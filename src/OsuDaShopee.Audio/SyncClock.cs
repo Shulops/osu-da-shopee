@@ -20,10 +20,11 @@ public sealed class SyncClock
     public void StartWithLeadIn(double leadInStartMs = -1800.0)
     {
         double safeStart = double.IsFinite(leadInStartMs) ? leadInStartMs : -1800.0;
+        double offset = double.IsFinite(GlobalAudioOffsetMs) ? GlobalAudioOffsetMs : 0.0;
         CurrentTimeMs = safeStart;
         IsRunning = true;
 
-        if (safeStart >= 0.0)
+        if (safeStart >= offset)
         {
             HasMusicStarted = true;
             OnMusicStartRequested?.Invoke();
@@ -66,8 +67,9 @@ public sealed class SyncClock
         double previousFrameTimeMs = CurrentTimeMs;
         double steppedTimeMs = previousFrameTimeMs + safeDelta;
 
+        double offset = double.IsFinite(GlobalAudioOffsetMs) ? GlobalAudioOffsetMs : 0.0;
         bool startedThisStep = false;
-        if (!HasMusicStarted && steppedTimeMs >= 0.0)
+        if (!HasMusicStarted && steppedTimeMs >= offset)
         {
             HasMusicStarted = true;
             startedThisStep = true;
@@ -81,7 +83,6 @@ public sealed class SyncClock
             return;
         }
 
-        double offset = double.IsFinite(GlobalAudioOffsetMs) ? GlobalAudioOffsetMs : 0.0;
         double targetMs = hardwareMusicTimeMs + offset;
         double error = targetMs - steppedTimeMs;
         double absError = Math.Abs(error);

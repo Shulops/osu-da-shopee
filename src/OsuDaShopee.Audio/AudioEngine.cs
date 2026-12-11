@@ -122,6 +122,11 @@ public sealed class AudioEngine : IDisposable
     public void StartGameplayTrack(float[] stereoPcm, int sampleRate, double leadInStartMs = -1800.0)
     {
         Mixer.LoadMusic(stereoPcm, sampleRate);
+        double offset = double.IsFinite(Clock.GlobalAudioOffsetMs) ? Clock.GlobalAudioOffsetMs : 0.0;
+        double audioStartMs = leadInStartMs - offset;
+        if (audioStartMs > 0.0)
+            Mixer.SeekMs(audioStartMs);
+
         Clock.StartWithLeadIn(leadInStartMs);
     }
 
@@ -149,9 +154,11 @@ public sealed class AudioEngine : IDisposable
     public void ResumeGameplay(double rewindMs = 0.0)
     {
         double safeRewind = double.IsFinite(rewindMs) && rewindMs > 0.0 ? rewindMs : 0.0;
+        double offset = double.IsFinite(Clock.GlobalAudioOffsetMs) ? Clock.GlobalAudioOffsetMs : 0.0;
         double targetMs = Clock.CurrentTimeMs - safeRewind;
+        double audioTargetMs = targetMs - offset;
 
-        if (targetMs < 0.0)
+        if (audioTargetMs < 0.0)
         {
             Mixer.Pause();
             Mixer.SeekMs(0.0);
@@ -160,7 +167,7 @@ public sealed class AudioEngine : IDisposable
         }
         else
         {
-            Mixer.SeekMs(targetMs);
+            Mixer.SeekMs(audioTargetMs);
             Mixer.Play();
             Clock.SeekTo(targetMs, musicAlreadyStarted: true);
             Clock.Resume();
@@ -203,7 +210,7 @@ public sealed class AudioEngine : IDisposable
 
     private double ComputeHardwareMusicTimeMs()
     {
-        long mixedFrames = Mixer.MixedMusicFrames;
+        Mixer.GetSyncSnapshot(out long mixedFrames, out long totalMixedOutputFrames);
         double mixedMs = (mixedFrames * 1000.0) / SampleRate;
 
         if (!IsHardwareActive || _player is null)
@@ -211,7 +218,6 @@ public sealed class AudioEngine : IDisposable
 
         try
         {
-            long totalMixedOutputFrames = Mixer.TotalOutputFramesMixed;
             WaveFormat outFmt = _player.OutputWaveFormat;
             if (outFmt.BlockAlign > 0 && outFmt.SampleRate > 0)
             {

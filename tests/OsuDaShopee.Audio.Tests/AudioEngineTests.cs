@@ -401,10 +401,149 @@ public sealed class AudioEngineTests
         {
             mixer.TriggerHitsound(SoundEffectId.HitNormal, 0.9f);
             mixer.Read(chunk.AsSpan());
+            mixer.GetSyncSnapshot(out _, out _);
             mixer.CopySpectrumBars(spectrum);
         }
         long allocatedAfter = GC.GetAllocatedBytesForCurrentThread();
 
         Assert.Equal(allocatedBefore, allocatedAfter);
+    }
+
+    [Fact]
+    public async Task RhythmAudioMixer_GetSyncSnapshot_IsAtomicAndEofSafeAcrossConcurrentThreads()
+    {
+        const int sampleRate = 48000;
+        const int trackFrames = 48000 * 2; // 2s = 200 chunks of 480 frames
+        Dictionary<SoundEffectId, float[]> hitsounds = ProceduralHitsounds.BuildAll(sampleRate);
+        var mixer = new RhythmAudioMixer(sampleRate, hitsounds);
+
+        var track = new float[trackFrames * 2];
+        for (int i = 0; i < track.Length; i++)
+            track[i] = 0.2f * MathF.Sin(i * 0.01f);
+
+        mixer.LoadMusic(track, sampleRate);
+        mixer.Play();
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        int readerDone = 0;
+
+        Task readerTask = Task.Run(() =>
+        {
+            var buf = new float[480 * 2];
+            for (int c = 0; c < 220; c++)
+            {
+                mixer.Read(buf.AsSpan());
+                Thread.SpinWait(50);
+            }
+            Volatile.Write(ref readerDone, 1);
+        }, cts.Token);
+
+        long prevMixed = 0;
+        long prevTotal = 0;
+        while (Volatile.Read(ref readerDone) == 0)
+        {
+            mixer.GetSyncSnapshot(out long mixed, out long total);
+            Assert.True(mixed >= prevMixed, $"MixedMusicFrames regressed: {mixed} < {prevMixed}");
+            Assert.True(total >= prevTotal, $"TotalOutputFramesMixed regressed: {total} < {prevTotal}");
+
+            if (total < trackFrames)
+                Assert.Equal(total, mixed);
+            else
+                Assert.Equal(trackFrames, mixed);
+
+            prevMixed = mixed;
+            prevTotal = total;
+        }
+
+        await readerTask;
+
+        // Verify loading a fresh long track while short tracks hit EOF never inherits stale stop state
+        var shortTrack = new float[480 * 2];
+        var longTrack = new float[48000 * 4 * 2]; // 4 seconds
+        for (int iter = 0; iter < 50; iter++)
+        {
+            mixer.LoadMusic(shortTrack, sampleRate);
+            mixer.Play();
+            // Spin-read chunk on background task to create tight EOF window
+            Task eofRead = Task.Run(() =>
+            {
+                var b = new float[480 * 2];
+                mixer.Read(b.AsSpan());
+            });
+            mixer.LoadMusic(longTrack, sampleRate);
+            mixer.Play();
+            await eofRead;
+            Assert.True(mixer.IsMusicPlaying, $"Long track stopped spuriously on iteration {iter}");
+            Assert.True(mixer.MixedMusicFrames <= 480L);
+        }
+    }
+
+    [Fact]
+    public void AudioEngine_ResumeGameplay_RespectsGlobalAudioOffsetAndRewindAcrossZero()
+    {
+        using var engine = new AudioEngine();
+        var track = new float[engine.SampleRate * 2 * 2]; // 2 seconds
+        for (int i = 0; i < track.Length; i++)
+            track[i] = 0.25f * MathF.Sin(i * 0.01f);
+
+        const double offsetMs = 40.0;
+        engine.ApplySettings(new UserSettings { GlobalAudioOffsetMs = offsetMs });
+        engine.StartGameplayTrack(track, engine.SampleRate, leadInStartMs: -20.0);
+
+        // At -20 + 30 = +10 ms, clock is still before offset (+40 ms), so music stays paused
+        engine.UpdateClock(30.0);
+        Assert.InRange(engine.Clock.CurrentTimeMs, 9.9, 10.1);
+        Assert.False(engine.Clock.HasMusicStarted);
+        Assert.False(engine.Mixer.IsMusicPlaying);
+
+        // Crossing +40 ms triggers music start cleanly
+        engine.UpdateClock(35.0);
+        Assert.True(engine.Clock.HasMusicStarted);
+        Assert.True(engine.Mixer.IsMusicPlaying);
+
+        // Pause at ~500 ms and resume with 100 ms rewind (clock -> ~400 ms, audio -> ~360 ms)
+        engine.Clock.SeekTo(500.0, musicAlreadyStarted: true);
+        engine.PauseGameplay();
+        engine.ResumeGameplay(rewindMs: 100.0);
+
+        Assert.True(engine.Clock.IsRunning);
+        Assert.True(engine.Clock.HasMusicStarted);
+        Assert.True(engine.Mixer.IsMusicPlaying);
+        Assert.Equal(400.0, engine.Clock.CurrentTimeMs, precision: 2);
+
+        double mixerMs = (engine.Mixer.MixedMusicFrames * 1000.0) / engine.SampleRate;
+        Assert.InRange(mixerMs, 359.5, 360.5);
+
+        // Pause near start (~60 ms) and rewind across audio 0 ms (targetMs = 15 ms, audioTargetMs = -25 ms < 0)
+        engine.Clock.SeekTo(60.0, musicAlreadyStarted: true);
+        engine.PauseGameplay();
+        engine.ResumeGameplay(rewindMs: 45.0);
+
+        Assert.True(engine.Clock.IsRunning);
+        Assert.False(engine.Clock.HasMusicStarted);
+        Assert.False(engine.Mixer.IsMusicPlaying);
+        Assert.Equal(0L, engine.Mixer.MixedMusicFrames);
+        Assert.Equal(15.0, engine.Clock.CurrentTimeMs, precision: 2);
+
+        // Advancing to 30 ms (< 40 ms offset) keeps music paused; advancing past 40 ms starts music
+        engine.UpdateClock(15.0);
+        Assert.False(engine.Clock.HasMusicStarted);
+        Assert.False(engine.Mixer.IsMusicPlaying);
+
+        engine.UpdateClock(15.0);
+        Assert.True(engine.Clock.HasMusicStarted);
+        Assert.True(engine.Mixer.IsMusicPlaying);
+
+        // Negative GlobalAudioOffsetMs (-40 ms): resuming at targetMs = 500 ms seeks mixer to 540 ms
+        engine.ApplySettings(new UserSettings { GlobalAudioOffsetMs = -40.0 });
+        engine.Clock.SeekTo(600.0, musicAlreadyStarted: true);
+        engine.PauseGameplay();
+        engine.ResumeGameplay(rewindMs: 100.0);
+
+        Assert.True(engine.Clock.HasMusicStarted);
+        Assert.True(engine.Mixer.IsMusicPlaying);
+        Assert.Equal(500.0, engine.Clock.CurrentTimeMs, precision: 2);
+        double negOffsetMixerMs = (engine.Mixer.MixedMusicFrames * 1000.0) / engine.SampleRate;
+        Assert.InRange(negOffsetMixerMs, 539.5, 540.5);
     }
 }
