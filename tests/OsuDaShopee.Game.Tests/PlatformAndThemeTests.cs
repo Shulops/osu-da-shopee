@@ -211,4 +211,53 @@ public class PlatformAndThemeTests
         Assert.Equal(0, input.GetChannel(InputChannelId.Key1).TotalPresses);
         Assert.Equal(0, input.GetChannel(InputChannelId.MouseLeft).TotalPresses);
     }
+
+    [Fact]
+    public void InputManager_SuppressedUntilRelease_BlocksHeldMouseLeftUntilReleasedAndRePressed()
+    {
+        var input = new InputManager();
+        var pos = new Vector2(256f, 192f);
+
+        // Simulate 2 prior M1 clicks before pausing
+        input.SampleFromRawState(pos, false, false, true, false, false);
+        input.SampleFromRawState(pos, false, false, false, false, false);
+        input.SampleFromRawState(pos, false, false, true, false, false);
+        input.SampleFromRawState(pos, false, false, false, false, false);
+        Assert.Equal(2, input.GetChannel(InputChannelId.MouseLeft).TotalPresses);
+
+        // Resume gameplay while MouseLeft is still physically held down (e.g. clicking "Continuar")
+        input.PrepareTrackerForGameplay(resetPressCounts: false);
+        input.SetSuppressedUntilRelease(key1Held: false, key2Held: false, mouseLeftHeld: true, mouseRightHeld: false);
+
+        // Held across consecutive frames -> emits 0 presses and keeps TotalPresses == 2
+        GameplayInputState heldFrame1 = input.SampleFromRawState(pos, false, false, true, false, false);
+        Assert.Equal(0, heldFrame1.PressEventsThisFrame);
+        Assert.False(heldFrame1.AnyHoldActive);
+        Assert.False(input.GetChannel(InputChannelId.MouseLeft).IsDown);
+        Assert.Equal(2, input.GetChannel(InputChannelId.MouseLeft).TotalPresses);
+
+        GameplayInputState heldFrame2 = input.SampleFromRawState(pos, false, false, true, false, false);
+        Assert.Equal(0, heldFrame2.PressEventsThisFrame);
+        Assert.False(heldFrame2.AnyHoldActive);
+        Assert.Equal(2, input.GetChannel(InputChannelId.MouseLeft).TotalPresses);
+
+        // Unsuppressed channel (Key1) still works immediately while MouseLeft remains suppressed
+        GameplayInputState keyWhileMouseSuppressed = input.SampleFromRawState(pos, true, false, true, false, false);
+        Assert.Equal(1, keyWhileMouseSuppressed.PressEventsThisFrame);
+        Assert.True(keyWhileMouseSuppressed.AnyHoldActive);
+        Assert.Equal(1, input.GetChannel(InputChannelId.Key1).TotalPresses);
+        Assert.Equal(2, input.GetChannel(InputChannelId.MouseLeft).TotalPresses);
+
+        // Releasing both clears the MouseLeft suppress flag without emitting a press
+        GameplayInputState releaseFrame = input.SampleFromRawState(pos, false, false, false, false, false);
+        Assert.Equal(0, releaseFrame.PressEventsThisFrame);
+        Assert.Equal(2, input.GetChannel(InputChannelId.MouseLeft).TotalPresses);
+
+        // Re-pressing MouseLeft after release emits a normal press and increments TotalPresses
+        GameplayInputState repressFrame = input.SampleFromRawState(pos, false, false, true, false, false);
+        Assert.Equal(1, repressFrame.PressEventsThisFrame);
+        Assert.True(repressFrame.AnyHoldActive);
+        Assert.True(input.GetChannel(InputChannelId.MouseLeft).IsDown);
+        Assert.Equal(3, input.GetChannel(InputChannelId.MouseLeft).TotalPresses);
+    }
 }

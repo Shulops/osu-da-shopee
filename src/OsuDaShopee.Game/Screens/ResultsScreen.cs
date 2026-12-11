@@ -397,7 +397,10 @@ public sealed class ResultsScreen : IGameScreen
             UiTheme.WithAlpha(theme.BackgroundBase, (theme.IsLightMode ? 0.55f : 0.42f) * alpha));
         Raylib.DrawRectangleRoundedLinesEx(rect, 0.08f, 10, 1.1f, UiTheme.WithAlpha(theme.PanelBorder, 0.75f * alpha));
 
-        _fonts.DrawText("Distribuição de Erro (ms)", new Vector2(rect.X + 18f, rect.Y + 12f), 15, UiTheme.WithAlpha(theme.TextPrimary, alpha), bold: true);
+        const string titleText = "Distribuição de Erro (ms)";
+        float titleMaxW = Math.Max(40f, rect.Width - 36f);
+        string safeTitle = _fonts.TruncateWithEllipsis(titleText, 15, titleMaxW, bold: true);
+        _fonts.DrawText(safeTitle, new Vector2(rect.X + 18f, rect.Y + 12f), 15, UiTheme.WithAlpha(theme.TextPrimary, alpha), bold: true);
 
         string meanDesc;
         if (_hitErrors.Length == 0)
@@ -414,13 +417,25 @@ public sealed class ResultsScreen : IGameScreen
             ? $"{meanDesc}   |   UR {ur:F0} (σ {_stdDevMs:F1} ms)"
             : meanDesc;
 
-        _fonts.DrawTextRight(rightReadout, new Vector2(rect.X + rect.Width - 18f, rect.Y + 14f), 13, UiTheme.WithAlpha(theme.TextMuted, alpha));
+        Vector2 titleSize = _fonts.MeasureText(safeTitle, 15, bold: true);
+        Vector2 readoutSize = _fonts.MeasureText(rightReadout, 13);
+        bool stackedHeader = rect.Width < 540f || titleSize.X + readoutSize.X + 48f > rect.Width;
+
+        if (stackedHeader)
+        {
+            string safeReadout = _fonts.TruncateWithEllipsis(rightReadout, 13, Math.Max(40f, rect.Width - 36f));
+            _fonts.DrawText(safeReadout, new Vector2(rect.X + 18f, rect.Y + 32f), 13, UiTheme.WithAlpha(theme.TextMuted, alpha));
+        }
+        else
+        {
+            _fonts.DrawTextRight(rightReadout, new Vector2(rect.X + rect.Width - 18f, rect.Y + 14f), 13, UiTheme.WithAlpha(theme.TextMuted, alpha));
+        }
 
         float padX = 24f;
         float plotX = rect.X + padX;
         float plotW = Math.Max(40f, rect.Width - padX * 2f);
-        float plotY = rect.Y + 44f;
-        float plotH = Math.Max(44f, rect.Height - 76f);
+        float plotY = rect.Y + (stackedHeader ? 58f : 44f);
+        float plotH = Math.Max(44f, rect.Height - (stackedHeader ? 90f : 76f));
         float centerX = plotX + plotW * 0.5f;
 
         double safeW50 = Math.Max(1.0, _w50);

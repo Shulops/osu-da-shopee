@@ -173,26 +173,27 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         MaintainPreviewLoop();
         HandleDragAndDrop();
 
+        float smooth = 1f - MathF.Exp((float)(-safeDt * 16.0));
+        _scrollOffset += (_targetScrollOffset - _scrollOffset) * smooth;
+
+        if (!IsBackgroundJobRunning())
+        {
+            if (_pendingOpenFileDialog)
+            {
+                _pendingOpenFileDialog = false;
+                OpenImportFileDialog();
+            }
+            else
+            {
+                HandleKeyboardShortcuts();
+            }
+        }
+
         if (_blurDirty && GetSelectedSong() is { } blurSong)
         {
             _blurDirty = false;
             EnsureBlurredBackground(blurSong);
         }
-
-        float smooth = 1f - MathF.Exp((float)(-safeDt * 16.0));
-        _scrollOffset += (_targetScrollOffset - _scrollOffset) * smooth;
-
-        if (IsBackgroundJobRunning())
-            return;
-
-        if (_pendingOpenFileDialog)
-        {
-            _pendingOpenFileDialog = false;
-            OpenImportFileDialog();
-            return;
-        }
-
-        HandleKeyboardShortcuts();
     }
 
     public void Render()
@@ -215,7 +216,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         ScreenUiHelper.DrawFullScreenBackdrop(bgTex, _shaders, theme, (float)_animTimeSec, energy, bgDim, screenW, screenH);
 
         bool modalBlocking = IsBackgroundJobRunning();
-        bool overlayBlocking = _screens.HasOverlay;
+        bool overlayBlocking = _screens.HasOverlay || _screens.IsTransitioning;
 
         ComputeLayout(screenW, screenH, out MenuLayout layout);
 
@@ -711,6 +712,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             return;
         }
 
+        CancelPendingPreviewDecode();
         _audioCache.TryGetValue(entry.Metadata.SongId, out CachedSongAudio? cached);
         int targetRate = _audio.SampleRate;
         int newSeed = Random.Shared.Next(1, int.MaxValue);
@@ -852,6 +854,12 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 _store.SaveRegeneratedBeatmaps(entry, newMaps);
                 if (finished.RegenCachedAudio is { } regenAudio)
                     CacheAudio(entry.Metadata.SongId, regenAudio);
+
+                if (string.Equals(entry.Metadata.SongId, _selectedSongId, StringComparison.OrdinalIgnoreCase) &&
+                    (!_previewStartedForCurrent || !_audio.Mixer.IsMusicPlaying))
+                {
+                    StartPreviewForSong(entry);
+                }
 
                 ShowToast("Mapas regerados com sucesso!", isError: false);
             }
@@ -1447,7 +1455,13 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         _fonts.DrawTextRight(clockText, new Vector2(innerX + innerW, waveY), 12, theme.PrimaryAccent, bold: true);
 
         Rectangle waveRect = new(innerX, waveY + 18f, innerW, waveH);
-        float? clickedProgress = UiPrimitives.DrawWaveformWidget(waveRect, entry.Metadata.WaveformPeaks, progress01, _spectrumBars, theme);
+        float? clickedProgress = UiPrimitives.DrawWaveformWidget(
+            waveRect,
+            entry.Metadata.WaveformPeaks,
+            progress01,
+            _spectrumBars,
+            theme,
+            interactable: !blocked);
         if (!blocked && clickedProgress is { } targetProg)
         {
             if (TryGetSongAudio(entry, out float[] pcm, out int rate))
@@ -2031,7 +2045,19 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
     private void CacheAudio(string songId, CachedSongAudio audio)
     {
-        if (!_audioCache.ContainsKey(songId))
+        if (_audioCache.TryGetValue(songId, out CachedSongAudio? existing))
+        {
+            if (audio.Features is null || audio.Tempo is null)
+            {
+                audio = new CachedSongAudio(
+                    audio.StereoPcm,
+                    audio.SampleRate,
+                    audio.MonoDsp44100 ?? existing.MonoDsp44100,
+                    audio.Features ?? existing.Features,
+                    audio.Tempo ?? existing.Tempo);
+            }
+        }
+        else
         {
             while (_audioCache.Count >= MaxCachedAudioEntries && _audioCacheOrder.Count > 0)
             {

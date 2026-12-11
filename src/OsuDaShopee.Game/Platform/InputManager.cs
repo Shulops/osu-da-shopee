@@ -15,6 +15,7 @@ public sealed class InputManager
     private const float InitialRawSnapThresholdSq = 140f * 140f;
 
     private readonly InputChannelTracker _tracker = new();
+    private readonly bool[] _suppressedUntilRelease = new bool[4];
     private bool _activeRawInput;
     private bool _justEnteredRawMode;
 
@@ -27,6 +28,11 @@ public sealed class InputManager
         ArgumentNullException.ThrowIfNull(settings);
 
         PrepareTrackerForGameplay(resetPressCounts);
+        SetSuppressedUntilRelease(
+            IsKeyDownSafe(settings.Key1),
+            IsKeyDownSafe(settings.Key2),
+            Raylib.IsMouseButtonDown(MouseButton.Left),
+            Raylib.IsMouseButtonDown(MouseButton.Right));
         VirtualCursorScreenPos = SanitizeScreenPos(currentScreenPos);
         IsInGameplayMode = true;
         _activeRawInput = settings.RawInputEnabled;
@@ -46,16 +52,31 @@ public sealed class InputManager
 
     internal void PrepareTrackerForGameplay(bool resetPressCounts)
     {
+        Array.Clear(_suppressedUntilRelease);
         if (resetPressCounts)
             _tracker.Reset();
         else
             _tracker.ResetHeldStates();
     }
 
+    internal void SetSuppressedUntilRelease(
+        bool key1Held,
+        bool key2Held,
+        bool mouseLeftHeld,
+        bool mouseRightHeld)
+    {
+        _suppressedUntilRelease[(int)InputChannelId.Key1] = key1Held;
+        _suppressedUntilRelease[(int)InputChannelId.Key2] = key2Held;
+        _suppressedUntilRelease[(int)InputChannelId.MouseLeft] = mouseLeftHeld;
+        _suppressedUntilRelease[(int)InputChannelId.MouseRight] = mouseRightHeld;
+    }
+
     public void ExitGameplay()
     {
         if (!IsInGameplayMode)
             return;
+
+        Array.Clear(_suppressedUntilRelease);
 
         if (_activeRawInput)
             Raylib.EnableCursor();
@@ -151,7 +172,7 @@ public sealed class InputManager
         bool mouseRightDown = Raylib.IsMouseButtonDown(MouseButton.Right);
 
         Vector2 playfieldPos = tf.ScreenToPlayfield(VirtualCursorScreenPos);
-        return _tracker.Update(
+        return SampleFromRawState(
             playfieldPos,
             key1Down,
             key2Down,
@@ -160,9 +181,47 @@ public sealed class InputManager
             settings.DisableMouseButtonsInGameplay);
     }
 
+    internal GameplayInputState SampleFromRawState(
+        Vector2 cursorPlayfieldPos,
+        bool rawKey1Down,
+        bool rawKey2Down,
+        bool rawMouseLeftDown,
+        bool rawMouseRightDown,
+        bool disableMouseButtonsInGameplay)
+    {
+        bool effKey1 = ApplySuppressMask(InputChannelId.Key1, rawKey1Down);
+        bool effKey2 = ApplySuppressMask(InputChannelId.Key2, rawKey2Down);
+        bool effMouseLeft = ApplySuppressMask(InputChannelId.MouseLeft, rawMouseLeftDown);
+        bool effMouseRight = ApplySuppressMask(InputChannelId.MouseRight, rawMouseRightDown);
+
+        return _tracker.Update(
+            cursorPlayfieldPos,
+            effKey1,
+            effKey2,
+            effMouseLeft,
+            effMouseRight,
+            disableMouseButtonsInGameplay);
+    }
+
+    private bool ApplySuppressMask(InputChannelId id, bool rawDown)
+    {
+        int idx = (int)id;
+        if (!_suppressedUntilRelease[idx])
+            return rawDown;
+
+        if (!rawDown)
+            _suppressedUntilRelease[idx] = false;
+
+        return false;
+    }
+
     public InputChannelSnapshot GetChannel(InputChannelId id) => _tracker.GetChannel(id);
 
-    public void Reset() => _tracker.Reset();
+    public void Reset()
+    {
+        _tracker.Reset();
+        Array.Clear(_suppressedUntilRelease);
+    }
 
     public static string GetKeyDisplayName(int raylibKeyCode)
     {

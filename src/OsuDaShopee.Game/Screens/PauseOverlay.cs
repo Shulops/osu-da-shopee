@@ -66,6 +66,13 @@ public sealed class PauseOverlay
         double safeDt = double.IsFinite(dtSec) && dtSec > 0.0 ? Math.Min(dtSec, 0.05) : 0.0;
         _openAnimSec += safeDt;
 
+        bool ctrl = Raylib.IsKeyDown(KeyboardKey.LeftControl) || Raylib.IsKeyDown(KeyboardKey.RightControl);
+        if (ctrl && Raylib.IsKeyPressed(KeyboardKey.O))
+        {
+            _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
+            return PauseAction.Settings;
+        }
+
         KeyboardKey pauseKey = _settings.PauseKey > 0 ? (KeyboardKey)_settings.PauseKey : KeyboardKey.Escape;
         if (Raylib.IsKeyPressed(pauseKey) || (pauseKey != KeyboardKey.Escape && Raylib.IsKeyPressed(KeyboardKey.Escape)))
         {

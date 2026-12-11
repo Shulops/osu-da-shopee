@@ -197,6 +197,8 @@ public sealed class GameplayScreen : IGameScreen
 
     public void OnExit()
     {
+        _audio.PauseGameplay();
+        _audio.UnloadTrack();
         _input.ExitGameplay();
         _sliders.InvalidateAll();
     }
@@ -584,6 +586,7 @@ public sealed class GameplayScreen : IGameScreen
 
                     case HitJudgment.Hit50:
                         Color c50 = theme.IsLightMode ? new Color(100, 116, 139, 255) : new Color(250, 204, 21, 255);
+                        if (theme.Id == VisualThemeId.MonochromeDark) c50 = new Color(148, 163, 184, 255);
                         SpawnJudgmentPopup(ev.Position, "50", c50);
                         break;
 
@@ -722,14 +725,7 @@ public sealed class GameplayScreen : IGameScreen
         DrawSdfHitCircle(screenPos, screenRadius, comboColor, fadeAlpha, theme);
 
         if (!state.IsCompleted || state.FinalJudgment != HitJudgment.Miss)
-        {
-            int fontSize = Math.Clamp((int)MathF.Round(screenRadius * 0.84f), 14, 72);
-            string numText = GetComboNumberString(circle.ComboNumber);
-            Color numColor = UiTheme.WithAlpha(Color.White, fadeAlpha);
-            Color shadowColor = UiTheme.WithAlpha(Color.Black, fadeAlpha * 0.55f);
-            _fonts.DrawTextCentered(numText, screenPos + new Vector2(0f, 1.5f), fontSize, shadowColor, bold: true);
-            _fonts.DrawTextCentered(numText, screenPos, fontSize, numColor, bold: true);
-        }
+            DrawComboNumber(screenPos, screenRadius, circle.ComboNumber, fadeAlpha, theme);
 
         if (!state.IsCompleted && tMs <= circle.StartTimeMs + _w50)
             DrawApproachCircle(screenPos, circle.StartTimeMs, tMs, comboColor, fadeAlpha, theme);
@@ -795,13 +791,7 @@ public sealed class GameplayScreen : IGameScreen
             Vector2 headScreen = _playfield.PlayfieldToScreen(curve.PositionAtProgress(0.0) + new Vector2(shakeOsu, 0f));
             float headRadius = _playfield.ScaleLength(_circleRadius);
             DrawSdfHitCircle(headScreen, headRadius, comboColor, fadeAlpha, theme);
-
-            int fontSize = Math.Clamp((int)MathF.Round(headRadius * 0.84f), 14, 72);
-            string numText = GetComboNumberString(slider.ComboNumber);
-            Color numColor = UiTheme.WithAlpha(Color.White, fadeAlpha);
-            Color shadowColor = UiTheme.WithAlpha(Color.Black, fadeAlpha * 0.55f);
-            _fonts.DrawTextCentered(numText, headScreen + new Vector2(0f, 1.5f), fontSize, shadowColor, bold: true);
-            _fonts.DrawTextCentered(numText, headScreen, fontSize, numColor, bold: true);
+            DrawComboNumber(headScreen, headRadius, slider.ComboNumber, fadeAlpha, theme);
 
             if (tMs <= slider.StartTimeMs + _w50)
                 DrawApproachCircle(headScreen, slider.StartTimeMs, tMs, comboColor, fadeAlpha, theme);
@@ -821,9 +811,36 @@ public sealed class GameplayScreen : IGameScreen
                 DrawSdfRing(ballScreen, followRadius, 0.036f, followCol, fadeAlpha * (state.SliderTracking ? 0.92f : 0.45f), theme);
             }
 
-            Color ballFill = theme.IsLightMode ? theme.PrimaryAccent : Color.White;
-            DrawSdfHitCircle(ballScreen, ballRadius, UiTheme.LerpColor(comboColor, ballFill, 0.35f), fadeAlpha, theme);
+            if (theme.Id == VisualThemeId.MonochromeDark)
+            {
+                DrawSdfHitCircle(ballScreen, ballRadius, new Color(14, 16, 22, 255), fadeAlpha, theme);
+                Raylib.DrawCircleV(ballScreen, ballRadius * 0.44f, UiTheme.WithAlpha(new Color(12, 14, 18, 255), fadeAlpha * 0.92f));
+            }
+            else
+            {
+                Color ballFill = theme.IsLightMode ? theme.PrimaryAccent : Color.White;
+                DrawSdfHitCircle(ballScreen, ballRadius, UiTheme.LerpColor(comboColor, ballFill, 0.35f), fadeAlpha, theme);
+            }
         }
+    }
+
+    private void DrawComboNumber(Vector2 screenPos, float radius, int comboNumber, float fadeAlpha, UiTheme theme)
+    {
+        int fontSize = Math.Clamp((int)MathF.Round(radius * 0.84f), 14, 72);
+        string numText = GetComboNumberString(comboNumber);
+        if (theme.Id == VisualThemeId.MonochromeDark)
+        {
+            Color haloColor = UiTheme.WithAlpha(Color.White, fadeAlpha * 0.35f);
+            Color inkColor = UiTheme.WithAlpha(new Color(12, 14, 18, 255), fadeAlpha);
+            _fonts.DrawTextCentered(numText, screenPos + new Vector2(0f, 1.0f), fontSize, haloColor, bold: true);
+            _fonts.DrawTextCentered(numText, screenPos, fontSize, inkColor, bold: true);
+            return;
+        }
+
+        Color numColor = UiTheme.WithAlpha(Color.White, fadeAlpha);
+        Color shadowColor = UiTheme.WithAlpha(Color.Black, fadeAlpha * 0.55f);
+        _fonts.DrawTextCentered(numText, screenPos + new Vector2(0f, 1.5f), fontSize, shadowColor, bold: true);
+        _fonts.DrawTextCentered(numText, screenPos, fontSize, numColor, bold: true);
     }
 
     private void RenderSpinner(Spinner spinner, ObjectRuntimeState state, double tMs, UiTheme theme)
@@ -1027,10 +1044,18 @@ public sealed class GameplayScreen : IGameScreen
         Vector2 wingA = anchorScreen - forward * (size * 0.45f) + perp * (size * 0.72f);
         Vector2 wingB = anchorScreen - forward * (size * 0.45f) - perp * (size * 0.72f);
 
-        Color arrowCol = theme.IsLightMode
-            ? UiTheme.WithAlpha(Color.White, fadeAlpha * 0.95f)
-            : UiTheme.WithAlpha(Color.White, fadeAlpha * 0.95f);
+        if (theme.Id == VisualThemeId.MonochromeDark)
+        {
+            Color outlineCol = UiTheme.WithAlpha(new Color(248, 250, 252, 255), fadeAlpha * 0.72f);
+            Color inkCol = UiTheme.WithAlpha(new Color(12, 14, 18, 255), fadeAlpha * 0.96f);
+            Raylib.DrawLineEx(wingA, tip, 5.2f, outlineCol);
+            Raylib.DrawLineEx(wingB, tip, 5.2f, outlineCol);
+            Raylib.DrawLineEx(wingA, tip, 3.0f, inkCol);
+            Raylib.DrawLineEx(wingB, tip, 3.0f, inkCol);
+            return;
+        }
 
+        Color arrowCol = UiTheme.WithAlpha(Color.White, fadeAlpha * 0.95f);
         Raylib.DrawLineEx(wingA, tip, 3.2f, arrowCol);
         Raylib.DrawLineEx(wingB, tip, 3.2f, arrowCol);
     }

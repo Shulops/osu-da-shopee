@@ -46,7 +46,8 @@ internal static class Program
 
         try
         {
-            audio = new AudioEngine();
+            string skinDir = Path.Combine(AppContext.BaseDirectory, "assets", "skin");
+            audio = new AudioEngine(skinOverrideDir: skinDir);
             audio.ApplySettings(settings);
 
             var themes = new ThemeManager(settings.Theme);
@@ -147,7 +148,8 @@ internal static class Program
             var store = new LibraryStore(tempRoot);
             UserSettings settings = store.LoadSettings();
 
-            audio = new AudioEngine();
+            string skinDir = Path.Combine(AppContext.BaseDirectory, "assets", "skin");
+            audio = new AudioEngine(skinOverrideDir: skinDir);
             audio.ApplySettings(settings);
 
             var themes = new ThemeManager(settings.Theme);

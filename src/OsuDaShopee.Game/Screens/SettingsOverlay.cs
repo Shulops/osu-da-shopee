@@ -39,6 +39,7 @@ public sealed class SettingsOverlay : IGameScreen
     private float _scrollOffset;
     private double _openAnimSec;
     private bool _justOpened;
+    private bool _settingsDirty;
 
     private bool _beatTestActive;
     private double _beatTestClockMs;
@@ -86,6 +87,7 @@ public sealed class SettingsOverlay : IGameScreen
         _lastAudioBeatIndex = -1;
         _beatRingFlash01 = 0f;
         _justOpened = true;
+        _settingsDirty = false;
     }
 
     public void OnExit()
@@ -93,7 +95,8 @@ public sealed class SettingsOverlay : IGameScreen
         _activeDragId = 0;
         _remapTarget = RemapTarget.None;
         _beatTestActive = false;
-        SaveSettingsSafe();
+        if (_settingsDirty)
+            SaveSettingsSafe();
     }
 
     public void Update(double dtSec)
@@ -169,7 +172,7 @@ public sealed class SettingsOverlay : IGameScreen
             13,
             UiTheme.WithAlpha(theme.TextMuted, eased));
 
-        bool headerInteractable = _activeDragId == 0;
+        bool headerInteractable = !_justOpened && _activeDragId == 0;
         Rectangle closeBtn = new(drawModal.X + drawModal.Width - pad - 98f, drawModal.Y + 20f, 98f, 38f);
         if (UiPrimitives.DrawButton(closeBtn, "Fechar", _fonts, theme, isPrimary: false, audio: _audio, fontSize: 15, alpha: eased, interactable: headerInteractable))
         {
@@ -252,7 +255,7 @@ public sealed class SettingsOverlay : IGameScreen
 
         float innerW = contentViewport.Width - (maxScroll > 2f ? 12f : 0f);
         float startY = contentViewport.Y - _scrollOffset;
-        bool contentInteractable = Raylib.CheckCollisionPointRec(mouse, contentViewport);
+        bool contentInteractable = !_justOpened && Raylib.CheckCollisionPointRec(mouse, contentViewport);
 
         switch (_activeTab)
         {
@@ -268,6 +271,9 @@ public sealed class SettingsOverlay : IGameScreen
         }
 
         Raylib.EndScissorMode();
+
+        if (_settingsDirty && _activeDragId == 0)
+            SaveSettingsSafe();
 
         if (maxScroll > 2f)
         {
@@ -414,7 +420,7 @@ public sealed class SettingsOverlay : IGameScreen
         }
 
         if (changed)
-            SaveSettingsSafe();
+            _settingsDirty = true;
     }
 
     private void RenderControlsTab(float x, float y, float width, UiTheme theme, float alpha, bool interactable)
@@ -541,7 +547,7 @@ public sealed class SettingsOverlay : IGameScreen
         DrawKeybindRow(new Rectangle(x + keyW + colGap, y + keyH + rowGap, keyW, keyH), "Tecla de Retry", _settings.RetryKey, RemapTarget.RetryKey, theme, alpha, interactable);
 
         if (changed)
-            SaveSettingsSafe();
+            _settingsDirty = true;
     }
 
     private void RenderAudioTab(float x, float y, float width, UiTheme theme, float alpha, bool interactable)
@@ -626,6 +632,8 @@ public sealed class SettingsOverlay : IGameScreen
         if (Math.Abs(newOffset - _settings.GlobalAudioOffsetMs) > 0.25)
         {
             _settings.GlobalAudioOffsetMs = Math.Round(newOffset);
+            if (_beatTestActive)
+                _lastAudioBeatIndex = (long)Math.Floor((_beatTestClockMs - _settings.GlobalAudioOffsetMs) / BeatIntervalMs);
             changed = true;
         }
         y += 72f;
@@ -633,7 +641,7 @@ public sealed class SettingsOverlay : IGameScreen
         if (changed)
         {
             _audio.ApplySettings(_settings);
-            SaveSettingsSafe();
+            _settingsDirty = true;
         }
 
         // Calibration beat-test card ("Testar Ritmo")
@@ -769,6 +777,7 @@ public sealed class SettingsOverlay : IGameScreen
 
         _remapTarget = RemapTarget.None;
         _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
+        _settingsDirty = true;
         SaveSettingsSafe();
     }
 
@@ -808,6 +817,7 @@ public sealed class SettingsOverlay : IGameScreen
 
     private void SaveSettingsSafe()
     {
+        _settingsDirty = false;
         try
         {
             _store.SaveSettings(_settings);

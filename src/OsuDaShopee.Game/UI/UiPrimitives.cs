@@ -450,7 +450,8 @@ public static class UiPrimitives
         float[] peaks,
         float progress01,
         ReadOnlySpan<float> liveSpectrum32,
-        UiTheme theme)
+        UiTheme theme,
+        bool interactable = true)
     {
         ArgumentNullException.ThrowIfNull(theme);
 
@@ -548,19 +549,22 @@ public static class UiPrimitives
         Raylib.DrawCircleV(new Vector2(playheadX, rect.Y + 7f), 3.8f, theme.PrimaryAccent);
 
         // Hover scrub indicator & click seek
-        Vector2 mouse = Raylib.GetMousePosition();
-        Rectangle seekHit = new(innerX, rect.Y, innerW, rect.Height);
-        if (Raylib.CheckCollisionPointRec(mouse, seekHit))
+        if (interactable)
         {
-            float hoverX = Math.Clamp(mouse.X, innerX, innerX + innerW);
-            Raylib.DrawLineEx(
-                new Vector2(hoverX, rect.Y + 8f),
-                new Vector2(hoverX, rect.Y + rect.Height - 8f),
-                1.2f,
-                UiTheme.WithAlpha(theme.TextPrimary, 0.40f));
+            Vector2 mouse = Raylib.GetMousePosition();
+            Rectangle seekHit = new(innerX, rect.Y, innerW, rect.Height);
+            if (Raylib.CheckCollisionPointRec(mouse, seekHit))
+            {
+                float hoverX = Math.Clamp(mouse.X, innerX, innerX + innerW);
+                Raylib.DrawLineEx(
+                    new Vector2(hoverX, rect.Y + 8f),
+                    new Vector2(hoverX, rect.Y + rect.Height - 8f),
+                    1.2f,
+                    UiTheme.WithAlpha(theme.TextPrimary, 0.40f));
 
-            if (Raylib.IsMouseButtonPressed(MouseButton.Left))
-                return Math.Clamp((hoverX - innerX) / innerW, 0f, 1f);
+                if (Raylib.IsMouseButtonPressed(MouseButton.Left))
+                    return Math.Clamp((hoverX - innerX) / innerW, 0f, 1f);
+            }
         }
 
         return null;
