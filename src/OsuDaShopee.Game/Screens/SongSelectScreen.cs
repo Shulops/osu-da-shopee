@@ -1,0 +1,2141 @@
+using System.Numerics;
+using OsuDaShopee.Audio;
+using OsuDaShopee.Core.Beatmaps;
+using OsuDaShopee.Core.Generator;
+using OsuDaShopee.Core.Settings;
+using OsuDaShopee.Core.Storage;
+using OsuDaShopee.Game.Platform;
+using OsuDaShopee.Game.Rendering;
+using OsuDaShopee.Game.UI;
+using Raylib_cs;
+
+namespace OsuDaShopee.Game.Screens;
+
+/// <summary>
+/// Modern, theme-adaptive Song Select screen featuring drag-and-drop & file dialog MP3 import,
+/// background DSP analysis modal, interactive waveform chorus preview, 3 difficulty cards,
+/// beatmap regeneration, and smooth transition into borderless <see cref="GameplayScreen"/>.
+/// </summary>
+public sealed class SongSelectScreen : IGameScreen, IDisposable
+{
+    private const int MaxCachedAudioEntries = 6;
+    private const int MaxCachedThumbnails = 32;
+    private const int BlurTargetWidth = 640;
+    private const int BlurTargetHeight = 360;
+    private const float ToastDurationSec = 3.8f;
+
+    private readonly LibraryStore _store;
+    private readonly AudioEngine _audio;
+    private readonly UserSettings _settings;
+    private readonly ThemeManager _themes;
+    private readonly ShaderLibrary _shaders;
+    private readonly FontManager _fonts;
+    private readonly SliderRenderer _sliders;
+    private readonly CursorTrailRenderer _cursorTrail;
+    private readonly InputManager _input;
+    private readonly ScreenManager _screens;
+    private readonly Action _openSettings;
+
+    private readonly BeatmapGeneratorPipeline _pipeline = new();
+    private readonly DemoTrackBundle _demoBundle;
+    private readonly LibrarySongEntry _demoEntry;
+    private readonly List<LibrarySongEntry> _allSongs = new();
+    private readonly List<LibrarySongEntry> _filteredSongs = new();
+
+    private readonly Dictionary<string, CachedSongAudio> _audioCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Queue<string> _audioCacheOrder = new();
+    private readonly Dictionary<string, Texture2D> _thumbnailCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Queue<string> _thumbnailCacheOrder = new();
+    private readonly float[] _spectrumBars = new float[32];
+
+    private readonly object _jobLock = new();
+    private BackgroundJobState? _activeJob;
+
+    private readonly object _previewLock = new();
+    private CancellationTokenSource? _previewCts;
+    private PreviewDecodeResult? _pendingPreviewResult;
+    private string? _decodingSongId;
+
+    private RenderTexture2D _blurTargetA;
+    private RenderTexture2D _blurTargetB;
+    private bool _blurTargetsCreated;
+    private bool _hasBlurredBg;
+    private string? _blurredSongId;
+
+    private string _selectedSongId = string.Empty;
+    private DifficultyPreset _selectedDifficulty = DifficultyPreset.Normal;
+    private bool _pendingLaunchOnDecode;
+    private bool _previewStartedForCurrent;
+
+    private string _searchQuery = string.Empty;
+    private bool _searchFocused;
+    private float _scrollOffset;
+    private float _targetScrollOffset;
+    private double _animTimeSec;
+
+    private string _toastMessage = string.Empty;
+    private bool _toastIsError;
+    private float _toastTimerSec;
+    private bool _disposed;
+
+    public SongSelectScreen(
+        LibraryStore store,
+        AudioEngine audio,
+        UserSettings settings,
+        ThemeManager themes,
+        ShaderLibrary shaders,
+        FontManager fonts,
+        SliderRenderer sliders,
+        CursorTrailRenderer cursorTrail,
+        InputManager input,
+        ScreenManager screens,
+        Action openSettings)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentNullException.ThrowIfNull(audio);
+        ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(themes);
+        ArgumentNullException.ThrowIfNull(shaders);
+        ArgumentNullException.ThrowIfNull(fonts);
+        ArgumentNullException.ThrowIfNull(sliders);
+        ArgumentNullException.ThrowIfNull(cursorTrail);
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(screens);
+        ArgumentNullException.ThrowIfNull(openSettings);
+
+        _store = store;
+        _audio = audio;
+        _settings = settings;
+        _themes = themes;
+        _shaders = shaders;
+        _fonts = fonts;
+        _sliders = sliders;
+        _cursorTrail = cursorTrail;
+        _input = input;
+        _screens = screens;
+        _openSettings = openSettings;
+
+        _demoBundle = DemoBeatmapFactory.Create(_audio.SampleRate);
+        _demoEntry = new LibrarySongEntry
+        {
+            Metadata = _demoBundle.Metadata,
+            FolderPath = string.Empty,
+            AudioFilePath = string.Empty,
+            CoverFilePath = null,
+            Beatmaps = _demoBundle.Beatmaps,
+            BestScores = _store.LoadDemoScores(),
+            IsBuiltInDemo = true
+        };
+
+        ReloadLibrary(selectDefaultIfNeeded: true);
+    }
+
+    public void OnEnter()
+    {
+        Raylib.EnableCursor();
+        _pendingLaunchOnDecode = false;
+        _searchFocused = false;
+        ReloadLibrary(selectDefaultIfNeeded: false);
+
+        if (GetSelectedSong() is { } current)
+        {
+            EnsureBlurredBackground(current);
+            StartPreviewForSong(current);
+        }
+    }
+
+    public void OnExit()
+    {
+        CancelPendingPreviewDecode();
+        _audio.StopPreview();
+        _pendingLaunchOnDecode = false;
+        _searchFocused = false;
+    }
+
+    public void Update(double dtSec)
+    {
+        double safeDt = double.IsFinite(dtSec) && dtSec > 0.0 ? Math.Min(dtSec, 0.05) : 0.0;
+        _animTimeSec += safeDt;
+
+        if (_toastTimerSec > 0f)
+            _toastTimerSec = MathF.Max(0f, _toastTimerSec - (float)safeDt);
+
+        _audio.ApplySettings(_settings);
+        _audio.UpdateClock(safeDt * 1000.0);
+
+        PollBackgroundJob();
+        PollPreviewDecode();
+        MaintainPreviewLoop();
+        HandleDragAndDrop();
+
+        float smooth = 1f - MathF.Exp((float)(-safeDt * 16.0));
+        _scrollOffset += (_targetScrollOffset - _scrollOffset) * smooth;
+
+        if (IsBackgroundJobRunning())
+            return;
+
+        HandleKeyboardShortcuts();
+    }
+
+    public void Render()
+    {
+        UiTheme theme = _themes.Current;
+        int screenW = Math.Max(1, Raylib.GetScreenWidth());
+        int screenH = Math.Max(1, Raylib.GetScreenHeight());
+
+        _audio.Mixer.CopySpectrumBars(_spectrumBars);
+        float energy = ComputeEnergy(_spectrumBars);
+        float bgDim = Math.Clamp(Math.Max(0.45f, _settings.BackgroundDim * 0.88f), 0f, 1f);
+
+        Texture2D? bgTex = _hasBlurredBg && _blurTargetsCreated ? _blurTargetB.Texture : null;
+        ScreenUiHelper.DrawFullScreenBackdrop(bgTex, _shaders, theme, (float)_animTimeSec, energy, bgDim, screenW, screenH);
+
+        bool modalBlocking = IsBackgroundJobRunning();
+        bool overlayBlocking = _screens.HasOverlay;
+
+        ComputeLayout(screenW, screenH, out MenuLayout layout);
+
+        RenderTopBar(layout, theme, modalBlocking || overlayBlocking);
+        RenderLeftLibrary(layout, theme, modalBlocking || overlayBlocking);
+        RenderRightDetails(layout, theme, modalBlocking || overlayBlocking);
+
+        if (IsBackgroundJobRunning())
+            RenderAnalyzingModal(screenW, screenH, theme);
+
+        if (_toastTimerSec > 0f)
+        {
+            float toastAlpha = Math.Clamp(_toastTimerSec / 0.35f, 0f, 1f);
+            UiPrimitives.DrawToast(_toastMessage, _toastIsError, toastAlpha, screenW, screenH, _fonts, theme);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+
+        CancelPendingPreviewDecode();
+
+        foreach (Texture2D tex in _thumbnailCache.Values)
+        {
+            if (tex.Id != 0 && Raylib.IsTextureValid(tex))
+                Raylib.UnloadTexture(tex);
+        }
+        _thumbnailCache.Clear();
+        _thumbnailCacheOrder.Clear();
+
+        if (_blurTargetsCreated)
+        {
+            if (Raylib.IsRenderTextureValid(_blurTargetA))
+                Raylib.UnloadRenderTexture(_blurTargetA);
+            if (Raylib.IsRenderTextureValid(_blurTargetB))
+                Raylib.UnloadRenderTexture(_blurTargetB);
+            _blurTargetsCreated = false;
+            _hasBlurredBg = false;
+        }
+    }
+
+    internal bool LaunchSelectedGameplay()
+    {
+        LibrarySongEntry? entry = GetSelectedSong();
+        if (entry is null)
+            return false;
+
+        Beatmap? beatmap = ResolveBeatmapForSelectedDifficulty(entry);
+        if (beatmap is null)
+        {
+            ShowToast("Nenhum mapa disponível para esta faixa.", isError: true);
+            return false;
+        }
+
+        if (!TryGetSongAudio(entry, out float[] stereoPcm, out int sampleRate))
+        {
+            _pendingLaunchOnDecode = true;
+            BeginAsyncPreviewDecode(entry);
+            ShowToast("Carregando áudio da faixa...", isError: false);
+            return false;
+        }
+
+        _pendingLaunchOnDecode = false;
+        CancelPendingPreviewDecode();
+        _audio.StopPreview();
+
+        EnsureBlurredBackground(entry);
+        Texture2D? bgTex = _hasBlurredBg && _blurTargetsCreated ? _blurTargetB.Texture : null;
+
+        var context = new GameplayContext
+        {
+            Metadata = entry.Metadata,
+            Beatmap = beatmap,
+            StereoPcm = stereoPcm,
+            SampleRate = sampleRate,
+            BlurredBackgroundTexture = bgTex,
+            OnCompleted = record =>
+            {
+                _store.SaveBestScore(entry, beatmap.Difficulty, record);
+            },
+            OnExitToMenu = () => _screens.TransitionTo(this),
+            OnOpenSettings = _openSettings
+        };
+
+        var gameplay = new GameplayScreen(
+            context,
+            _audio,
+            _settings,
+            _themes,
+            _shaders,
+            _fonts,
+            _sliders,
+            _cursorTrail,
+            _input,
+            _screens);
+
+        _screens.TransitionTo(gameplay);
+        return true;
+    }
+
+    private void ReloadLibrary(bool selectDefaultIfNeeded)
+    {
+        _allSongs.Clear();
+        List<LibrarySongEntry> saved = _store.LoadAllSongs();
+        _allSongs.AddRange(saved);
+
+        _demoEntry.BestScores = _store.LoadDemoScores();
+        _allSongs.Add(_demoEntry);
+
+        ApplySearchFilter();
+
+        if (selectDefaultIfNeeded || GetSelectedSong() is null)
+        {
+            LibrarySongEntry initial = _allSongs.Count > 0 ? _allSongs[0] : _demoEntry;
+            SelectSong(initial, restartPreview: false);
+        }
+    }
+
+    private void ApplySearchFilter()
+    {
+        _filteredSongs.Clear();
+        string q = _searchQuery.Trim();
+
+        for (int i = 0; i < _allSongs.Count; i++)
+        {
+            LibrarySongEntry entry = _allSongs[i];
+            if (string.IsNullOrEmpty(q) ||
+                entry.Metadata.Title.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                entry.Metadata.Artist.Contains(q, StringComparison.OrdinalIgnoreCase))
+            {
+                _filteredSongs.Add(entry);
+            }
+        }
+    }
+
+    private LibrarySongEntry? GetSelectedSong()
+    {
+        for (int i = 0; i < _allSongs.Count; i++)
+        {
+            if (string.Equals(_allSongs[i].Metadata.SongId, _selectedSongId, StringComparison.OrdinalIgnoreCase))
+                return _allSongs[i];
+        }
+
+        return _allSongs.Count > 0 ? _allSongs[0] : null;
+    }
+
+    private void SelectSong(LibrarySongEntry entry, bool restartPreview = true)
+    {
+        bool changed = !string.Equals(_selectedSongId, entry.Metadata.SongId, StringComparison.OrdinalIgnoreCase);
+        _selectedSongId = entry.Metadata.SongId;
+        _pendingLaunchOnDecode = false;
+
+        if (!entry.Beatmaps.ContainsKey(_selectedDifficulty))
+        {
+            if (entry.Beatmaps.ContainsKey(DifficultyPreset.Normal))
+                _selectedDifficulty = DifficultyPreset.Normal;
+            else if (entry.Beatmaps.Count > 0)
+                _selectedDifficulty = entry.Beatmaps.Keys.First();
+        }
+
+        EnsureBlurredBackground(entry);
+        if (changed || restartPreview)
+            StartPreviewForSong(entry);
+    }
+
+    private Beatmap? ResolveBeatmapForSelectedDifficulty(LibrarySongEntry entry)
+    {
+        if (entry.Beatmaps.TryGetValue(_selectedDifficulty, out Beatmap? selected))
+            return selected;
+
+        if (entry.Beatmaps.TryGetValue(DifficultyPreset.Normal, out Beatmap? normal))
+            return normal;
+
+        return entry.Beatmaps.Values.FirstOrDefault();
+    }
+
+    private void StartPreviewForSong(LibrarySongEntry entry)
+    {
+        if (TryGetSongAudio(entry, out float[] pcm, out int sampleRate))
+        {
+            CancelPendingPreviewDecode();
+            double startMs = Math.Clamp(entry.Metadata.PreviewTimeMs, 0.0, Math.Max(0.0, entry.Metadata.DurationMs - 2000.0));
+            _audio.PlayPreview(pcm, sampleRate, startMs);
+            _previewStartedForCurrent = true;
+            return;
+        }
+
+        _previewStartedForCurrent = false;
+        _audio.StopPreview();
+        BeginAsyncPreviewDecode(entry);
+    }
+
+    private bool TryGetSongAudio(LibrarySongEntry entry, out float[] stereoPcm, out int sampleRate)
+    {
+        if (entry.IsBuiltInDemo)
+        {
+            stereoPcm = _demoBundle.StereoPcm48000;
+            sampleRate = _demoBundle.SampleRate;
+            return true;
+        }
+
+        if (_audioCache.TryGetValue(entry.Metadata.SongId, out CachedSongAudio? cached))
+        {
+            stereoPcm = cached.StereoPcm;
+            sampleRate = cached.SampleRate;
+            return true;
+        }
+
+        stereoPcm = Array.Empty<float>();
+        sampleRate = _audio.SampleRate;
+        return false;
+    }
+
+    private void BeginAsyncPreviewDecode(LibrarySongEntry entry)
+    {
+        if (entry.IsBuiltInDemo || string.IsNullOrWhiteSpace(entry.AudioFilePath))
+            return;
+
+        lock (_previewLock)
+        {
+            if (string.Equals(_decodingSongId, entry.Metadata.SongId, StringComparison.OrdinalIgnoreCase) &&
+                _previewCts is not null &&
+                !_previewCts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            _previewCts?.Cancel();
+            _previewCts?.Dispose();
+            _previewCts = new CancellationTokenSource();
+            _decodingSongId = entry.Metadata.SongId;
+            _pendingPreviewResult = null;
+        }
+
+        CancellationToken token = _previewCts.Token;
+        string songId = entry.Metadata.SongId;
+        string audioPath = entry.AudioFilePath;
+        int targetRate = _audio.SampleRate;
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (token.IsCancellationRequested)
+                    return;
+
+                DecodedMp3 decoded = Mp3Decoder.Decode(audioPath, targetRate);
+                if (token.IsCancellationRequested)
+                    return;
+
+                lock (_previewLock)
+                {
+                    if (!token.IsCancellationRequested)
+                        _pendingPreviewResult = new PreviewDecodeResult(songId, decoded, null);
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_previewLock)
+                {
+                    if (!token.IsCancellationRequested)
+                        _pendingPreviewResult = new PreviewDecodeResult(songId, null, ex.Message);
+                }
+            }
+        }, token);
+    }
+
+    private void CancelPendingPreviewDecode()
+    {
+        lock (_previewLock)
+        {
+            _previewCts?.Cancel();
+            _previewCts?.Dispose();
+            _previewCts = null;
+            _decodingSongId = null;
+            _pendingPreviewResult = null;
+        }
+    }
+
+    private void PollPreviewDecode()
+    {
+        PreviewDecodeResult? result;
+        lock (_previewLock)
+        {
+            result = _pendingPreviewResult;
+            if (result is null)
+                return;
+
+            _pendingPreviewResult = null;
+            _decodingSongId = null;
+        }
+
+        if (result.ErrorMessage is not null)
+        {
+            if (string.Equals(result.SongId, _selectedSongId, StringComparison.OrdinalIgnoreCase))
+            {
+                _pendingLaunchOnDecode = false;
+                ShowToast($"Erro ao ler áudio: {result.ErrorMessage}", isError: true);
+            }
+            return;
+        }
+
+        if (result.Decoded is { } decoded)
+        {
+            CacheAudio(
+                result.SongId,
+                new CachedSongAudio(decoded.StereoPlayback, decoded.PlaybackSampleRate, decoded.MonoDsp44100, null, null));
+
+            if (string.Equals(result.SongId, _selectedSongId, StringComparison.OrdinalIgnoreCase))
+            {
+                LibrarySongEntry? current = GetSelectedSong();
+                if (current is not null)
+                {
+                    if (_pendingLaunchOnDecode)
+                    {
+                        _pendingLaunchOnDecode = false;
+                        LaunchSelectedGameplay();
+                    }
+                    else
+                    {
+                        double startMs = Math.Clamp(current.Metadata.PreviewTimeMs, 0.0, Math.Max(0.0, current.Metadata.DurationMs - 2000.0));
+                        _audio.PlayPreview(decoded.StereoPlayback, decoded.PlaybackSampleRate, startMs);
+                        _previewStartedForCurrent = true;
+                    }
+                }
+            }
+        }
+    }
+
+    private void MaintainPreviewLoop()
+    {
+        if (!_previewStartedForCurrent || IsBackgroundJobRunning() || _screens.HasOverlay)
+            return;
+
+        LibrarySongEntry? entry = GetSelectedSong();
+        if (entry is null || !TryGetSongAudio(entry, out _, out _))
+            return;
+
+        double durationMs = _audio.Mixer.MusicDurationMs;
+        if (durationMs > 2000.0 && !_audio.Mixer.IsMusicPlaying)
+        {
+            double loopMs = Math.Clamp(entry.Metadata.PreviewTimeMs, 0.0, Math.Max(0.0, durationMs - 2000.0));
+            _audio.Mixer.SeekMs(loopMs);
+            _audio.Mixer.Play();
+            _audio.Clock.SeekTo(loopMs, musicAlreadyStarted: true);
+            _audio.Clock.Resume();
+        }
+    }
+
+    private void HandleDragAndDrop()
+    {
+        if (!Raylib.IsFileDropped())
+            return;
+
+        string[] dropped = Raylib.GetDroppedFiles();
+        if (dropped is null || dropped.Length == 0)
+            return;
+
+        if (_screens.HasOverlay)
+            return;
+
+        if (IsBackgroundJobRunning())
+        {
+            ShowToast("Aguarde a análise atual terminar.", isError: true);
+            return;
+        }
+
+        string? mp3Path = null;
+        for (int i = 0; i < dropped.Length; i++)
+        {
+            string candidate = dropped[i];
+            if (!string.IsNullOrWhiteSpace(candidate) &&
+                string.Equals(Path.GetExtension(candidate), ".mp3", StringComparison.OrdinalIgnoreCase))
+            {
+                mp3Path = candidate;
+                break;
+            }
+        }
+
+        if (mp3Path is null)
+        {
+            string ext = Path.GetExtension(dropped[0]);
+            string extLabel = string.IsNullOrWhiteSpace(ext) ? "desconhecido" : ext;
+            ShowToast($"Arquivo inválido ({extLabel}): arraste um arquivo .mp3.", isError: true);
+            return;
+        }
+
+        StartImportPipeline(mp3Path);
+    }
+
+    private void OpenImportFileDialog()
+    {
+        if (IsBackgroundJobRunning())
+            return;
+
+        string? filePath = NativeFileDialog.OpenMp3FileDialog(title: "Importar Música MP3");
+        if (string.IsNullOrWhiteSpace(filePath))
+            return;
+
+        if (!string.Equals(Path.GetExtension(filePath), ".mp3", StringComparison.OrdinalIgnoreCase))
+        {
+            ShowToast("Formato inválido: selecione um arquivo .mp3.", isError: true);
+            return;
+        }
+
+        StartImportPipeline(filePath);
+    }
+
+    private void StartImportPipeline(string sourceMp3Path)
+    {
+        if (IsBackgroundJobRunning())
+            return;
+
+        CancelPendingPreviewDecode();
+        _audio.StopPreview();
+
+        var job = new BackgroundJobState
+        {
+            Kind = JobKind.Import,
+            SourcePath = sourceMp3Path,
+            StageName = "Decodificando MP3...",
+            Progress01 = 0.03f
+        };
+
+        lock (_jobLock)
+            _activeJob = job;
+
+        int targetRate = _audio.SampleRate;
+        int seed = Random.Shared.Next(1, int.MaxValue);
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                DecodedMp3 decoded = Mp3Decoder.Decode(sourceMp3Path, targetRate);
+
+                UpdateJobProgress(job, "Separando Harmonia / Percussão...", 0.14f);
+
+                BeatmapGenerationResult generated = _pipeline.GenerateFromMonoPcm(
+                    decoded.MonoDsp44100,
+                    Mp3Decoder.DspSampleRate,
+                    seed,
+                    p => UpdateJobProgress(job, TranslateStageName(p.StageName), 0.14f + p.Progress01 * 0.82f));
+
+                decoded.Metadata.MinBpm = generated.Tempo.MinBpm;
+                decoded.Metadata.MaxBpm = generated.Tempo.MaxBpm;
+                decoded.Metadata.PreviewTimeMs = generated.Features.ChorusPreviewTimeMs;
+
+                UpdateJobProgress(job, "Salvando na Biblioteca...", 0.98f);
+
+                lock (_jobLock)
+                {
+                    job.Decoded = decoded;
+                    job.Generated = generated;
+                    job.Progress01 = 1f;
+                    job.Completed = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_jobLock)
+                {
+                    job.ErrorMessage = ex is Mp3DecodeException
+                        ? $"Arquivo inválido ou corrompido: {TrimErrorMessage(ex.Message)}"
+                        : $"Falha ao importar música: {TrimErrorMessage(ex.Message)}";
+                    job.Completed = true;
+                }
+            }
+        });
+    }
+
+    private void StartRegeneratePipeline(LibrarySongEntry entry)
+    {
+        if (IsBackgroundJobRunning())
+            return;
+
+        if (entry.IsBuiltInDemo)
+        {
+            ShowToast("A faixa Demo possui mapas fixos de demonstração.", isError: false);
+            return;
+        }
+
+        _audioCache.TryGetValue(entry.Metadata.SongId, out CachedSongAudio? cached);
+        int targetRate = _audio.SampleRate;
+        int newSeed = Random.Shared.Next(1, int.MaxValue);
+
+        var job = new BackgroundJobState
+        {
+            Kind = JobKind.Regenerate,
+            TargetEntry = entry,
+            StageName = cached?.Features is not null ? "Regerando Fluxo..." : "Analisando Áudio...",
+            Progress01 = 0.05f
+        };
+
+        lock (_jobLock)
+            _activeJob = job;
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (cached?.Features is not null && cached.Tempo is not null)
+                {
+                    Dictionary<DifficultyPreset, Beatmap> newMaps = _pipeline.RegenerateWithSeed(
+                        cached.Features,
+                        cached.Tempo,
+                        newSeed,
+                        p => UpdateJobProgress(job, TranslateStageName(p.StageName), p.Progress01));
+
+                    lock (_jobLock)
+                    {
+                        job.RegeneratedBeatmaps = newMaps;
+                        job.Completed = true;
+                    }
+                    return;
+                }
+
+                float[] monoDsp;
+                float[]? stereo = cached?.StereoPcm;
+                int rate = cached?.SampleRate ?? targetRate;
+
+                if (cached?.MonoDsp44100 is { Length: > 0 })
+                {
+                    monoDsp = cached.MonoDsp44100;
+                }
+                else
+                {
+                    UpdateJobProgress(job, "Decodificando MP3...", 0.08f);
+                    DecodedMp3 decoded = Mp3Decoder.Decode(entry.AudioFilePath, targetRate);
+                    monoDsp = decoded.MonoDsp44100;
+                    stereo = decoded.StereoPlayback;
+                    rate = decoded.PlaybackSampleRate;
+                }
+
+                BeatmapGenerationResult result = _pipeline.GenerateFromMonoPcm(
+                    monoDsp,
+                    Mp3Decoder.DspSampleRate,
+                    newSeed,
+                    p => UpdateJobProgress(job, TranslateStageName(p.StageName), 0.12f + p.Progress01 * 0.86f));
+
+                lock (_jobLock)
+                {
+                    job.RegeneratedBeatmaps = result.Beatmaps;
+                    job.RegenCachedAudio = stereo is not null
+                        ? new CachedSongAudio(stereo, rate, monoDsp, result.Features, result.Tempo)
+                        : null;
+                    job.Completed = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_jobLock)
+                {
+                    job.ErrorMessage = $"Falha ao regerar mapas: {TrimErrorMessage(ex.Message)}";
+                    job.Completed = true;
+                }
+            }
+        });
+    }
+
+    private void PollBackgroundJob()
+    {
+        BackgroundJobState? finished = null;
+        lock (_jobLock)
+        {
+            if (_activeJob is null || !_activeJob.Completed)
+                return;
+
+            finished = _activeJob;
+            _activeJob = null;
+        }
+
+        if (finished.ErrorMessage is not null)
+        {
+            ShowToast(finished.ErrorMessage, isError: true);
+            if (GetSelectedSong() is { } current)
+                StartPreviewForSong(current);
+            return;
+        }
+
+        if (finished.Kind == JobKind.Import &&
+            finished.Decoded is { } decoded &&
+            finished.Generated is { } generated &&
+            !string.IsNullOrWhiteSpace(finished.SourcePath))
+        {
+            try
+            {
+                LibrarySongEntry saved = _store.SaveImportedSong(
+                    finished.SourcePath,
+                    decoded.Metadata,
+                    decoded.CoverArtBytes,
+                    generated.Beatmaps);
+
+                CacheAudio(
+                    saved.Metadata.SongId,
+                    new CachedSongAudio(
+                        decoded.StereoPlayback,
+                        decoded.PlaybackSampleRate,
+                        decoded.MonoDsp44100,
+                        generated.Features,
+                        generated.Tempo));
+
+                ReloadLibrary(selectDefaultIfNeeded: false);
+                SelectSong(saved, restartPreview: true);
+                _targetScrollOffset = 0f;
+                ShowToast($"Importado: {saved.Metadata.Title}", isError: false);
+            }
+            catch (Exception ex)
+            {
+                ShowToast($"Erro ao salvar na biblioteca: {TrimErrorMessage(ex.Message)}", isError: true);
+            }
+        }
+        else if (finished.Kind == JobKind.Regenerate &&
+                 finished.TargetEntry is { } entry &&
+                 finished.RegeneratedBeatmaps is { } newMaps)
+        {
+            try
+            {
+                _store.SaveRegeneratedBeatmaps(entry, newMaps);
+                if (finished.RegenCachedAudio is { } regenAudio)
+                    CacheAudio(entry.Metadata.SongId, regenAudio);
+
+                ShowToast("Mapas regerados com sucesso!", isError: false);
+            }
+            catch (Exception ex)
+            {
+                ShowToast($"Erro ao salvar mapas regerados: {TrimErrorMessage(ex.Message)}", isError: true);
+            }
+        }
+    }
+
+    private void DeleteSongEntry(LibrarySongEntry entry)
+    {
+        if (entry.IsBuiltInDemo)
+            return;
+
+        bool wasSelected = string.Equals(entry.Metadata.SongId, _selectedSongId, StringComparison.OrdinalIgnoreCase);
+        if (wasSelected)
+        {
+            CancelPendingPreviewDecode();
+            _audio.StopPreview();
+            _previewStartedForCurrent = false;
+        }
+
+        _store.DeleteSong(entry);
+        _audioCache.Remove(entry.Metadata.SongId);
+
+        if (_thumbnailCache.Remove(entry.Metadata.SongId, out Texture2D tex) && tex.Id != 0 && Raylib.IsTextureValid(tex))
+            Raylib.UnloadTexture(tex);
+
+        ReloadLibrary(selectDefaultIfNeeded: true);
+        if (wasSelected && GetSelectedSong() is { } next)
+            SelectSong(next, restartPreview: true);
+
+        ShowToast($"Removido: {entry.Metadata.Title}", isError: false);
+    }
+
+    private void HandleKeyboardShortcuts()
+    {
+        bool ctrl = Raylib.IsKeyDown(KeyboardKey.LeftControl) || Raylib.IsKeyDown(KeyboardKey.RightControl);
+
+        if (ctrl && Raylib.IsKeyPressed(KeyboardKey.O))
+        {
+            _openSettings();
+            return;
+        }
+
+        if (ctrl && Raylib.IsKeyPressed(KeyboardKey.F))
+        {
+            _searchFocused = true;
+            return;
+        }
+
+        if (_searchFocused)
+        {
+            int codepoint;
+            while ((codepoint = Raylib.GetCharPressed()) > 0)
+            {
+                if (_searchQuery.Length < 48 && codepoint >= 32 && codepoint != 127)
+                {
+                    _searchQuery += char.ConvertFromUtf32(codepoint);
+                    ApplySearchFilter();
+                    _targetScrollOffset = 0f;
+                }
+            }
+
+            if ((Raylib.IsKeyPressed(KeyboardKey.Backspace) || Raylib.IsKeyPressedRepeat(KeyboardKey.Backspace)) &&
+                _searchQuery.Length > 0)
+            {
+                _searchQuery = _searchQuery[..^1];
+                ApplySearchFilter();
+                _targetScrollOffset = 0f;
+            }
+
+            if (Raylib.IsKeyPressed(KeyboardKey.Escape))
+            {
+                if (_searchQuery.Length > 0)
+                {
+                    _searchQuery = string.Empty;
+                    ApplySearchFilter();
+                }
+                else
+                {
+                    _searchFocused = false;
+                }
+                return;
+            }
+
+            if (Raylib.IsKeyPressed(KeyboardKey.Enter))
+            {
+                _searchFocused = false;
+                return;
+            }
+        }
+        else
+        {
+            if (Raylib.IsKeyPressed(KeyboardKey.Enter))
+            {
+                _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
+                LaunchSelectedGameplay();
+                return;
+            }
+        }
+
+        if (_filteredSongs.Count > 0)
+        {
+            int currentIdx = -1;
+            for (int i = 0; i < _filteredSongs.Count; i++)
+            {
+                if (string.Equals(_filteredSongs[i].Metadata.SongId, _selectedSongId, StringComparison.OrdinalIgnoreCase))
+                {
+                    currentIdx = i;
+                    break;
+                }
+            }
+
+            if (Raylib.IsKeyPressed(KeyboardKey.Down))
+            {
+                int nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % _filteredSongs.Count;
+                _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHover);
+                SelectSong(_filteredSongs[nextIdx]);
+            }
+            else if (Raylib.IsKeyPressed(KeyboardKey.Up))
+            {
+                int prevIdx = currentIdx <= 0 ? _filteredSongs.Count - 1 : currentIdx - 1;
+                _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHover);
+                SelectSong(_filteredSongs[prevIdx]);
+            }
+        }
+
+        if (!_searchFocused)
+        {
+            if (Raylib.IsKeyPressed(KeyboardKey.Left))
+                StepDifficulty(-1);
+            else if (Raylib.IsKeyPressed(KeyboardKey.Right))
+                StepDifficulty(1);
+        }
+    }
+
+    private void StepDifficulty(int delta)
+    {
+        LibrarySongEntry? entry = GetSelectedSong();
+        if (entry is null)
+            return;
+
+        DifficultyPreset[] order = [DifficultyPreset.Easy, DifficultyPreset.Normal, DifficultyPreset.Hard];
+        int idx = Array.IndexOf(order, _selectedDifficulty);
+        if (idx < 0)
+            idx = 1;
+
+        for (int step = 1; step <= order.Length; step++)
+        {
+            int nextIdx = ((idx + delta * step) % order.Length + order.Length) % order.Length;
+            if (entry.Beatmaps.ContainsKey(order[nextIdx]))
+            {
+                _selectedDifficulty = order[nextIdx];
+                _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHover);
+                return;
+            }
+        }
+    }
+
+    private void RenderTopBar(MenuLayout layout, UiTheme theme, bool blocked)
+    {
+        UiPrimitives.DrawGlassPanel(layout.TopBar, theme, radius: 14f);
+
+        // Brand emblem + title
+        Vector2 emblemCenter = new(layout.TopBar.X + 34f, layout.TopBar.Y + layout.TopBar.Height * 0.5f);
+        Raylib.DrawCircleV(emblemCenter, 17f, UiTheme.WithAlpha(theme.PrimaryAccent, theme.IsLightMode ? 0.14f : 0.22f));
+        Raylib.DrawRing(emblemCenter, 13.5f, 16.5f, 0f, 360f, 32, theme.PrimaryAccent);
+        DrawPlayTriangle(emblemCenter + new Vector2(1.5f, 0f), 6.5f, theme.SecondaryAccent);
+
+        float titleX = layout.TopBar.X + 62f;
+        _fonts.DrawText("OSU DA SHOPEE", new Vector2(titleX, layout.TopBar.Y + 14f), 20, theme.TextPrimary, bold: true);
+        _fonts.DrawText(theme.DisplayName, new Vector2(titleX, layout.TopBar.Y + 38f), 12, theme.PrimaryAccent, bold: true);
+
+        // Search Box
+        Rectangle searchRect = layout.SearchBox;
+        Vector2 mouse = Raylib.GetMousePosition();
+        bool searchHover = !blocked && Raylib.CheckCollisionPointRec(mouse, searchRect);
+
+        if (!blocked && Raylib.IsMouseButtonPressed(MouseButton.Left))
+        {
+            Rectangle clearRect = new(searchRect.X + searchRect.Width - 32f, searchRect.Y + 6f, 26f, searchRect.Height - 12f);
+            if (_searchQuery.Length > 0 && Raylib.CheckCollisionPointRec(mouse, clearRect))
+            {
+                _searchQuery = string.Empty;
+                ApplySearchFilter();
+                _searchFocused = true;
+                _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
+            }
+            else
+            {
+                _searchFocused = searchHover;
+            }
+        }
+
+        Color searchBg = theme.IsLightMode
+            ? UiTheme.LerpColor(theme.BackgroundBase, Color.White, 0.55f)
+            : UiTheme.LerpColor(theme.BackgroundBase, theme.PanelFill, 0.55f);
+        float searchRound = UiPrimitives.ComputeRoundness(searchRect, 10f);
+        Raylib.DrawRectangleRounded(searchRect, searchRound, 8, searchBg);
+        Raylib.DrawRectangleRoundedLinesEx(
+            searchRect,
+            searchRound,
+            8,
+            _searchFocused ? 1.6f : 1.0f,
+            _searchFocused ? theme.PrimaryAccent : theme.PanelBorder);
+
+        // Magnifying glass vector icon
+        Vector2 magCenter = new(searchRect.X + 18f, searchRect.Y + searchRect.Height * 0.5f - 1f);
+        Raylib.DrawCircleLines((int)magCenter.X, (int)magCenter.Y, 5.5f, theme.TextMuted);
+        Raylib.DrawLineEx(magCenter + new Vector2(4f, 4f), magCenter + new Vector2(8.5f, 8.5f), 1.8f, theme.TextMuted);
+
+        float textMaxW = searchRect.Width - 68f;
+        bool hasQuery = _searchQuery.Length > 0;
+        string displayQuery = hasQuery
+            ? _fonts.TruncateWithEllipsis(_searchQuery, 15, textMaxW)
+            : "Buscar música ou artista...";
+
+        Vector2 qSize = _fonts.MeasureText(displayQuery, 15);
+        float qY = searchRect.Y + (searchRect.Height - qSize.Y) * 0.5f;
+        _fonts.DrawText(displayQuery, new Vector2(searchRect.X + 34f, qY), 15, hasQuery ? theme.TextPrimary : theme.TextMuted);
+
+        if (_searchFocused && ((int)(_animTimeSec * 2.0) % 2 == 0))
+        {
+            float caretX = searchRect.X + 34f + (hasQuery ? qSize.X + 2f : 0f);
+            Raylib.DrawLineEx(
+                new Vector2(caretX, searchRect.Y + 9f),
+                new Vector2(caretX, searchRect.Y + searchRect.Height - 9f),
+                1.6f,
+                theme.PrimaryAccent);
+        }
+
+        if (hasQuery)
+        {
+            _fonts.DrawTextCentered(
+                "×",
+                new Vector2(searchRect.X + searchRect.Width - 18f, searchRect.Y + searchRect.Height * 0.5f),
+                18,
+                theme.TextMuted,
+                bold: true);
+        }
+
+        // Drop zone hint pill
+        if (layout.DropHintBadge.Width >= 90f)
+        {
+            float pulse = 0.55f + 0.45f * MathF.Sin((float)_animTimeSec * 2.2f);
+            Color badgeBorder = UiTheme.LerpColor(theme.PanelBorder, theme.PrimaryAccent, 0.35f + 0.25f * pulse);
+            float badgeRound = UiPrimitives.ComputeRoundness(layout.DropHintBadge, 10f);
+            Raylib.DrawRectangleRounded(
+                layout.DropHintBadge,
+                badgeRound,
+                8,
+                UiTheme.WithAlpha(theme.PrimaryAccent, theme.IsLightMode ? 0.08f : 0.11f));
+            Raylib.DrawRectangleRoundedLinesEx(layout.DropHintBadge, badgeRound, 8, 1.1f, badgeBorder);
+
+            string hintLabel = layout.DropHintBadge.Width > 175f ? "Arraste qualquer .mp3 aqui" : "Arraste .mp3";
+            _fonts.DrawTextCentered(
+                hintLabel,
+                new Vector2(layout.DropHintBadge.X + layout.DropHintBadge.Width * 0.5f, layout.DropHintBadge.Y + layout.DropHintBadge.Height * 0.5f),
+                13,
+                theme.PrimaryAccent,
+                bold: true);
+        }
+
+        // Import MP3 button
+        if (UiPrimitives.DrawButton(
+                layout.ImportButton,
+                "+ Importar MP3",
+                _fonts,
+                theme,
+                isPrimary: false,
+                isSelected: false,
+                accentOverride: theme.SecondaryAccent,
+                audio: _audio,
+                fontSize: 15,
+                enabled: !blocked) && !blocked)
+        {
+            OpenImportFileDialog();
+        }
+
+        // Settings button with vector gear icon
+        if (UiPrimitives.DrawButton(
+                layout.SettingsButton,
+                "   Config",
+                _fonts,
+                theme,
+                isPrimary: false,
+                isSelected: false,
+                audio: _audio,
+                fontSize: 15,
+                enabled: !blocked) && !blocked)
+        {
+            _openSettings();
+        }
+        DrawGearIcon(
+            new Vector2(layout.SettingsButton.X + 20f, layout.SettingsButton.Y + layout.SettingsButton.Height * 0.5f),
+            6.2f,
+            theme.PrimaryAccent);
+    }
+
+    private void RenderLeftLibrary(MenuLayout layout, UiTheme theme, bool blocked)
+    {
+        UiPrimitives.DrawGlassPanel(layout.LeftPanel, theme, radius: 16f);
+
+        float pad = 16f;
+        _fonts.DrawText(
+            "BIBLIOTECA",
+            new Vector2(layout.LeftPanel.X + pad, layout.LeftPanel.Y + 15f),
+            14,
+            theme.TextMuted,
+            bold: true);
+
+        string countText = _filteredSongs.Count == 1 ? "1 faixa" : $"{_filteredSongs.Count} faixas";
+        _fonts.DrawTextRight(
+            countText,
+            new Vector2(layout.LeftPanel.X + layout.LeftPanel.Width - pad, layout.LeftPanel.Y + 15f),
+            13,
+            theme.PrimaryAccent,
+            bold: true);
+
+        Rectangle listRect = new(
+            layout.LeftPanel.X + 12f,
+            layout.LeftPanel.Y + 44f,
+            layout.LeftPanel.Width - 24f,
+            MathF.Max(40f, layout.LeftPanel.Height - 56f));
+
+        const float cardH = 82f;
+        const float cardGap = 10f;
+        float contentHeight = _filteredSongs.Count > 0
+            ? _filteredSongs.Count * cardH + (_filteredSongs.Count - 1) * cardGap
+            : 0f;
+        float maxScroll = MathF.Max(0f, contentHeight - listRect.Height);
+
+        Vector2 mouse = Raylib.GetMousePosition();
+        if (!blocked && Raylib.CheckCollisionPointRec(mouse, listRect))
+        {
+            float wheel = Raylib.GetMouseWheelMove();
+            if (MathF.Abs(wheel) > 0.01f)
+                _targetScrollOffset = Math.Clamp(_targetScrollOffset - wheel * 52f, 0f, maxScroll);
+        }
+        _targetScrollOffset = Math.Clamp(_targetScrollOffset, 0f, maxScroll);
+        _scrollOffset = Math.Clamp(_scrollOffset, 0f, maxScroll);
+
+        Raylib.BeginScissorMode(
+            (int)MathF.Floor(listRect.X),
+            (int)MathF.Floor(listRect.Y),
+            Math.Max(1, (int)MathF.Ceiling(listRect.Width)),
+            Math.Max(1, (int)MathF.Ceiling(listRect.Height)));
+
+        LibrarySongEntry? pendingDelete = null;
+        if (_filteredSongs.Count == 0)
+        {
+            _fonts.DrawTextCentered(
+                "Nenhuma faixa encontrada",
+                new Vector2(listRect.X + listRect.Width * 0.5f, listRect.Y + listRect.Height * 0.44f),
+                16,
+                theme.TextMuted);
+            _fonts.DrawTextCentered(
+                "Limpe a busca ou arraste um .mp3",
+                new Vector2(listRect.X + listRect.Width * 0.5f, listRect.Y + listRect.Height * 0.44f + 26f),
+                13,
+                theme.TextMuted);
+        }
+        else
+        {
+            bool hasScrollbar = maxScroll > 2f;
+            float cardW = listRect.Width - (hasScrollbar ? 10f : 0f);
+
+            for (int i = 0; i < _filteredSongs.Count; i++)
+            {
+                float cardY = listRect.Y + i * (cardH + cardGap) - _scrollOffset;
+                if (cardY + cardH < listRect.Y - 4f || cardY > listRect.Y + listRect.Height + 4f)
+                    continue;
+
+                LibrarySongEntry entry = _filteredSongs[i];
+                Rectangle cardRect = new(listRect.X, cardY, cardW, cardH);
+                bool isSelected = string.Equals(entry.Metadata.SongId, _selectedSongId, StringComparison.OrdinalIgnoreCase);
+                bool cardHovered = !blocked &&
+                                   Raylib.CheckCollisionPointRec(mouse, listRect) &&
+                                   Raylib.CheckCollisionPointRec(mouse, cardRect);
+
+                if (RenderSongCard(cardRect, entry, isSelected, cardHovered, theme, blocked, mouse))
+                    pendingDelete = entry;
+            }
+        }
+
+        Raylib.EndScissorMode();
+
+        if (pendingDelete is not null)
+            DeleteSongEntry(pendingDelete);
+
+        if (maxScroll > 2f)
+        {
+            float barTrackH = listRect.Height - 8f;
+            float thumbH = Math.Clamp((listRect.Height / contentHeight) * barTrackH, 28f, barTrackH);
+            float thumbY = listRect.Y + 4f + (_scrollOffset / maxScroll) * (barTrackH - thumbH);
+            float trackX = listRect.X + listRect.Width - 5f;
+            Raylib.DrawRectangleRounded(new Rectangle(trackX, listRect.Y + 4f, 4f, barTrackH), 0.5f, 4, UiTheme.WithAlpha(theme.PanelBorder, 0.35f));
+            Raylib.DrawRectangleRounded(new Rectangle(trackX, thumbY, 4f, thumbH), 0.5f, 4, theme.PrimaryAccent);
+        }
+    }
+
+    private bool RenderSongCard(
+        Rectangle rect,
+        LibrarySongEntry entry,
+        bool isSelected,
+        bool isHovered,
+        UiTheme theme,
+        bool blocked,
+        Vector2 mouse)
+    {
+        float roundness = UiPrimitives.ComputeRoundness(rect, 12f);
+        Color fill = isSelected
+            ? UiTheme.LerpColor(theme.PanelFill, theme.PrimaryAccent, theme.IsLightMode ? 0.12f : 0.22f)
+            : (isHovered
+                ? UiTheme.LerpColor(theme.PanelFill, theme.PrimaryAccent, theme.IsLightMode ? 0.06f : 0.10f)
+                : UiTheme.LerpColor(theme.BackgroundBase, theme.PanelFill, 0.52f));
+
+        Color border = isSelected
+            ? theme.PrimaryAccent
+            : (isHovered ? UiTheme.WithAlpha(theme.PrimaryAccent, 0.65f) : theme.PanelBorder);
+
+        Raylib.DrawRectangleRounded(rect, roundness, 10, fill);
+
+        if (theme.IsGlossyAero && (isSelected || isHovered))
+        {
+            Raylib.DrawRectangleRounded(
+                new Rectangle(rect.X + 2f, rect.Y + 2f, rect.Width - 4f, rect.Height * 0.42f),
+                roundness,
+                8,
+                new Color(255, 255, 255, isSelected ? 46 : 28));
+        }
+
+        Raylib.DrawRectangleRoundedLinesEx(rect, roundness, 10, isSelected ? 1.8f : 1.0f, border);
+
+        if (isSelected)
+        {
+            Raylib.DrawRectangleRounded(
+                new Rectangle(rect.X + 4f, rect.Y + 12f, 4f, rect.Height - 24f),
+                0.5f,
+                4,
+                theme.PrimaryAccent);
+        }
+
+        // Square cover thumbnail or sleek vinyl emblem
+        Rectangle thumbRect = new(rect.X + 14f, rect.Y + 11f, 60f, 60f);
+        DrawCoverThumbnail(thumbRect, entry, theme, spinWhenPlaying: false);
+
+        float textX = thumbRect.X + thumbRect.Width + 12f;
+        Rectangle deleteRect = new(rect.X + rect.Width - 32f, rect.Y + 10f, 24f, 24f);
+        bool showDelete = !entry.IsBuiltInDemo && (isHovered || isSelected);
+        float titleMaxW = MathF.Max(40f, rect.Width - (textX - rect.X) - (showDelete ? 40f : 14f));
+
+        string safeTitle = _fonts.TruncateWithEllipsis(
+            string.IsNullOrWhiteSpace(entry.Metadata.Title) ? "Sem Título" : entry.Metadata.Title,
+            16,
+            titleMaxW,
+            bold: true);
+        _fonts.DrawText(safeTitle, new Vector2(textX, rect.Y + 11f), 16, theme.TextPrimary, bold: true);
+
+        string safeArtist = _fonts.TruncateWithEllipsis(
+            string.IsNullOrWhiteSpace(entry.Metadata.Artist) ? "Artista Desconhecido" : entry.Metadata.Artist,
+            13,
+            titleMaxW);
+        _fonts.DrawText(safeArtist, new Vector2(textX, rect.Y + 32f), 13, theme.TextMuted);
+
+        // Bottom badges: BPM + Duration + DEMO tag
+        string bpmLabel = FormatBpmLabel(entry.Metadata);
+        string durLabel = ScreenUiHelper.FormatClockMmSs(entry.Metadata.DurationMs);
+        float badgeY = rect.Y + 54f;
+
+        Vector2 bpmSize = _fonts.MeasureText(bpmLabel, 11, bold: true);
+        float bpmPillW = bpmSize.X + 12f;
+        Rectangle bpmPill = new(textX, badgeY, bpmPillW, 19f);
+        Raylib.DrawRectangleRounded(bpmPill, 0.45f, 6, UiTheme.WithAlpha(theme.PrimaryAccent, theme.IsLightMode ? 0.12f : 0.18f));
+        _fonts.DrawTextCentered(bpmLabel, new Vector2(bpmPill.X + bpmPillW * 0.5f, bpmPill.Y + 9.5f), 11, theme.PrimaryAccent, bold: true);
+
+        _fonts.DrawText(durLabel, new Vector2(textX + bpmPillW + 8f, badgeY + 2f), 12, theme.TextMuted);
+
+        if (entry.IsBuiltInDemo)
+        {
+            Rectangle demoPill = new(rect.X + rect.Width - 58f, badgeY, 46f, 19f);
+            Raylib.DrawRectangleRounded(demoPill, 0.45f, 6, UiTheme.WithAlpha(theme.SecondaryAccent, theme.IsLightMode ? 0.14f : 0.22f));
+            _fonts.DrawTextCentered("DEMO", new Vector2(demoPill.X + 23f, demoPill.Y + 9.5f), 11, theme.SecondaryAccent, bold: true);
+        }
+
+        if (showDelete)
+        {
+            bool delHovered = !blocked && Raylib.CheckCollisionPointRec(mouse, deleteRect);
+            Color delCol = delHovered
+                ? (theme.IsLightMode ? new Color(185, 28, 28, 255) : new Color(244, 63, 94, 255))
+                : theme.TextMuted;
+            if (delHovered)
+                Raylib.DrawRectangleRounded(deleteRect, 0.4f, 6, UiTheme.WithAlpha(delCol, 0.18f));
+
+            _fonts.DrawTextCentered(
+                "×",
+                new Vector2(deleteRect.X + deleteRect.Width * 0.5f, deleteRect.Y + deleteRect.Height * 0.5f),
+                17,
+                delCol,
+                bold: true);
+
+            if (!blocked && delHovered && Raylib.IsMouseButtonPressed(MouseButton.Left))
+            {
+                _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
+                return true;
+            }
+        }
+
+        if (!blocked && isHovered && Raylib.IsMouseButtonPressed(MouseButton.Left))
+        {
+            _searchFocused = false;
+            _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
+            SelectSong(entry);
+        }
+
+        return false;
+    }
+
+    private void RenderRightDetails(MenuLayout layout, UiTheme theme, bool blocked)
+    {
+        UiPrimitives.DrawGlassPanel(layout.RightPanel, theme, radius: 16f);
+
+        LibrarySongEntry? entry = GetSelectedSong();
+        if (entry is null)
+            return;
+
+        Beatmap? activeMap = ResolveBeatmapForSelectedDifficulty(entry);
+        float pad = 22f;
+        float innerX = layout.RightPanel.X + pad;
+        float innerW = layout.RightPanel.Width - pad * 2f;
+        float y = layout.RightPanel.Y + pad;
+
+        // 1. Hero Cover + Song Metadata
+        float coverSize = layout.IsCompact ? 96f : 118f;
+        Rectangle heroCover = new(innerX, y, coverSize, coverSize);
+        DrawCoverThumbnail(heroCover, entry, theme, spinWhenPlaying: _audio.Mixer.IsMusicPlaying);
+
+        float metaX = heroCover.X + coverSize + 18f;
+        float metaW = MathF.Max(120f, innerX + innerW - metaX);
+
+        string safeTitle = _fonts.TruncateWithEllipsis(
+            string.IsNullOrWhiteSpace(entry.Metadata.Title) ? "Sem Título" : entry.Metadata.Title,
+            layout.IsCompact ? 24 : 28,
+            metaW,
+            bold: true);
+        _fonts.DrawText(safeTitle, new Vector2(metaX, y + 2f), layout.IsCompact ? 24 : 28, theme.TextPrimary, bold: true);
+
+        string artistAlbum = string.IsNullOrWhiteSpace(entry.Metadata.Album)
+            ? entry.Metadata.Artist
+            : $"{entry.Metadata.Artist}  ·  {entry.Metadata.Album}";
+        if (string.IsNullOrWhiteSpace(artistAlbum))
+            artistAlbum = "Artista Desconhecido";
+        string safeArtist = _fonts.TruncateWithEllipsis(artistAlbum, 16, metaW);
+        _fonts.DrawText(safeArtist, new Vector2(metaX, y + (layout.IsCompact ? 34f : 38f)), 16, theme.TextMuted);
+
+        // Metadata badges row
+        float pillsY = y + coverSize - 32f;
+        float px = metaX;
+        px += DrawInfoPill(px, pillsY, FormatBpmLabel(entry.Metadata), theme.PrimaryAccent, theme) + 8f;
+        px += DrawInfoPill(px, pillsY, ScreenUiHelper.FormatClockMmSs(entry.Metadata.DurationMs), theme.SecondaryAccent, theme) + 8f;
+        if (activeMap is not null)
+            px += DrawInfoPill(px, pillsY, $"★ {activeMap.StarRating:F2}", ScreenUiHelper.GetDifficultyColor(activeMap.Difficulty, theme), theme) + 8f;
+        if (entry.IsBuiltInDemo)
+            DrawInfoPill(px, pillsY, "DEMO", theme.EasyColor, theme);
+
+        // 2. Interactive Waveform Preview
+        float waveY = y + coverSize + (layout.IsCompact ? 14f : 18f);
+        float waveH = layout.IsCompact ? 68f : 82f;
+
+        double totalMs = _audio.Mixer.MusicDurationMs > 1.0
+            ? _audio.Mixer.MusicDurationMs
+            : Math.Max(1.0, entry.Metadata.DurationMs);
+        double curMs = _previewStartedForCurrent ? Math.Clamp(_audio.Clock.CurrentTimeMs, 0.0, totalMs) : entry.Metadata.PreviewTimeMs;
+        float progress01 = (float)Math.Clamp(curMs / totalMs, 0.0, 1.0);
+
+        string waveHeader = "PREVIEW DE ÁUDIO (clique na onda para navegar)";
+        _fonts.DrawText(waveHeader, new Vector2(innerX, waveY), 12, theme.TextMuted, bold: true);
+        string clockText = $"{ScreenUiHelper.FormatClockMmSs(curMs)} / {ScreenUiHelper.FormatClockMmSs(totalMs)}";
+        _fonts.DrawTextRight(clockText, new Vector2(innerX + innerW, waveY), 12, theme.PrimaryAccent, bold: true);
+
+        Rectangle waveRect = new(innerX, waveY + 18f, innerW, waveH);
+        float? clickedProgress = UiPrimitives.DrawWaveformWidget(waveRect, entry.Metadata.WaveformPeaks, progress01, _spectrumBars, theme);
+        if (!blocked && clickedProgress is { } targetProg)
+        {
+            if (TryGetSongAudio(entry, out float[] pcm, out int rate))
+            {
+                double seekMs = targetProg * totalMs;
+                if (!_previewStartedForCurrent)
+                {
+                    _audio.PlayPreview(pcm, rate, seekMs);
+                    _previewStartedForCurrent = true;
+                }
+                else
+                {
+                    _audio.Mixer.SeekMs(seekMs);
+                    _audio.Mixer.Play();
+                    _audio.Clock.SeekTo(seekMs, musicAlreadyStarted: true);
+                    _audio.Clock.Resume();
+                }
+            }
+            else
+            {
+                BeginAsyncPreviewDecode(entry);
+            }
+        }
+
+        // 3. 3 Difficulty Cards (EASY / NORMAL / HARD)
+        float diffY = waveRect.Y + waveRect.Height + (layout.IsCompact ? 14f : 18f);
+        float diffH = layout.IsCompact ? 106f : 122f;
+        float diffGap = 12f;
+        float diffW = (innerW - diffGap * 2f) / 3f;
+
+        DifficultyPreset[] diffs = [DifficultyPreset.Easy, DifficultyPreset.Normal, DifficultyPreset.Hard];
+        for (int i = 0; i < diffs.Length; i++)
+        {
+            DifficultyPreset diff = diffs[i];
+            Rectangle cardRect = new(innerX + i * (diffW + diffGap), diffY, diffW, diffH);
+            entry.Beatmaps.TryGetValue(diff, out Beatmap? diffMap);
+            entry.BestScores.TryGetValue(diff, out PlayScoreRecord? bestScore);
+            bool isSelected = diff == _selectedDifficulty;
+
+            if (RenderDifficultyCard(cardRect, diff, diffMap, bestScore, isSelected, theme, blocked) && !blocked && diffMap is not null)
+            {
+                _selectedDifficulty = diff;
+                _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
+                activeMap = diffMap;
+            }
+        }
+
+        // 4. Stat Pills Row (AR, CS, OD, HP, Objects)
+        float statsY = diffY + diffH + (layout.IsCompact ? 12f : 16f);
+        float statsH = 44f;
+        if (activeMap is not null)
+        {
+            float statGap = 10f;
+            float statW = (innerW - statGap * 4f) / 5f;
+            DrawStatPill(new Rectangle(innerX, statsY, statW, statsH), "AR", $"{activeMap.Ar:F1}", theme);
+            DrawStatPill(new Rectangle(innerX + (statW + statGap), statsY, statW, statsH), "CS", $"{activeMap.Cs:F1}", theme);
+            DrawStatPill(new Rectangle(innerX + 2f * (statW + statGap), statsY, statW, statsH), "OD", $"{activeMap.Od:F1}", theme);
+            DrawStatPill(new Rectangle(innerX + 3f * (statW + statGap), statsY, statW, statsH), "HP", $"{activeMap.Hp:F1}", theme);
+            DrawStatPill(new Rectangle(innerX + 4f * (statW + statGap), statsY, statW, statsH), "OBJETOS", activeMap.Objects.Count.ToString(), theme);
+        }
+
+        // 5. Bottom Action Row: Regerar + Shortcut hint + PLAY
+        float btnH = 52f;
+        float actionY = layout.RightPanel.Y + layout.RightPanel.Height - btnH - pad;
+        float regenW = Math.Clamp(innerW * 0.24f, 130f, 180f);
+        float playW = Math.Clamp(innerW * 0.34f, 180f, 250f);
+
+        Rectangle regenRect = new(innerX, actionY, regenW, btnH);
+        string regenLabel = entry.IsBuiltInDemo ? "Demo Fixo" : "Regerar";
+        if (UiPrimitives.DrawButton(
+                regenRect,
+                regenLabel,
+                _fonts,
+                theme,
+                isPrimary: false,
+                isSelected: false,
+                audio: _audio,
+                fontSize: 16,
+                enabled: !blocked && !entry.IsBuiltInDemo) && !blocked && !entry.IsBuiltInDemo)
+        {
+            StartRegeneratePipeline(entry);
+        }
+
+        float hintMaxW = MathF.Max(0f, innerW - regenW - playW - 24f);
+        if (hintMaxW >= 120f)
+        {
+            string hint = _fonts.TruncateWithEllipsis("Enter: Jogar   ·   Ctrl+O: Config", 13, hintMaxW);
+            _fonts.DrawTextCentered(
+                hint,
+                new Vector2(regenRect.X + regenW + (innerW - regenW - playW) * 0.5f, actionY + btnH * 0.5f),
+                13,
+                theme.TextMuted);
+        }
+
+        Rectangle playRect = new(innerX + innerW - playW, actionY, playW, btnH);
+        string playLabel = _pendingLaunchOnDecode ? "CARREGANDO..." : "   PLAY";
+        if (UiPrimitives.DrawButton(
+                playRect,
+                playLabel,
+                _fonts,
+                theme,
+                isPrimary: true,
+                isSelected: false,
+                audio: _audio,
+                fontSize: 20,
+                enabled: !blocked && activeMap is not null) && !blocked && activeMap is not null)
+        {
+            LaunchSelectedGameplay();
+        }
+
+        if (!_pendingLaunchOnDecode)
+        {
+            Color iconCol = theme.Id switch
+            {
+                VisualThemeId.MonochromeDark => new Color(10, 11, 15, 255),
+                VisualThemeId.MonochromeLight => Color.White,
+                VisualThemeId.NeonGlass => new Color(8, 12, 22, 255),
+                _ => Color.White
+            };
+            DrawPlayTriangle(new Vector2(playRect.X + playRect.Width * 0.5f - 40f, playRect.Y + btnH * 0.5f), 7.5f, iconCol);
+        }
+    }
+
+    private bool RenderDifficultyCard(
+        Rectangle rect,
+        DifficultyPreset diff,
+        Beatmap? map,
+        PlayScoreRecord? bestScore,
+        bool isSelected,
+        UiTheme theme,
+        bool blocked)
+    {
+        Vector2 mouse = Raylib.GetMousePosition();
+        bool available = map is not null;
+        bool hovered = !blocked && available && Raylib.CheckCollisionPointRec(mouse, rect);
+        bool clicked = hovered && Raylib.IsMouseButtonPressed(MouseButton.Left);
+
+        Color diffColor = ScreenUiHelper.GetDifficultyColor(diff, theme);
+        UiPrimitives.DrawGlassPanel(
+            rect,
+            theme,
+            radius: 12f,
+            highlighted: isSelected || hovered,
+            accentOverride: diffColor,
+            alpha: available ? 1f : 0.45f);
+
+        // Top color bar
+        Raylib.DrawRectangleRounded(
+            new Rectangle(rect.X + 12f, rect.Y + 8f, rect.Width - 24f, 4f),
+            0.5f,
+            4,
+            diffColor);
+
+        string diffName = ScreenUiHelper.GetDifficultyDisplayName(diff);
+        _fonts.DrawText(diffName, new Vector2(rect.X + 14f, rect.Y + 20f), 16, theme.TextPrimary, bold: true);
+
+        if (map is not null)
+        {
+            _fonts.DrawTextRight(
+                $"★ {map.StarRating:F2}",
+                new Vector2(rect.X + rect.Width - 14f, rect.Y + 20f),
+                14,
+                diffColor,
+                bold: true);
+
+            if (bestScore is not null)
+            {
+                string gradeStr = bestScore.Grade.ToString();
+                Rectangle gradeBadge = new(rect.X + 14f, rect.Y + rect.Height - 46f, 34f, 30f);
+                Raylib.DrawRectangleRounded(gradeBadge, 0.35f, 6, UiTheme.WithAlpha(diffColor, theme.IsLightMode ? 0.16f : 0.24f));
+                Raylib.DrawRectangleRoundedLinesEx(gradeBadge, 0.35f, 6, 1.0f, UiTheme.WithAlpha(diffColor, 0.75f));
+                _fonts.DrawTextCentered(
+                    gradeStr,
+                    new Vector2(gradeBadge.X + gradeBadge.Width * 0.5f, gradeBadge.Y + gradeBadge.Height * 0.5f),
+                    15,
+                    theme.IsLightMode ? theme.TextPrimary : diffColor,
+                    bold: true);
+
+                float scoreX = gradeBadge.X + gradeBadge.Width + 10f;
+                _fonts.DrawText(
+                    ScreenUiHelper.FormatScore8(bestScore.Score),
+                    new Vector2(scoreX, rect.Y + rect.Height - 48f),
+                    14,
+                    theme.TextPrimary,
+                    bold: true);
+                _fonts.DrawText(
+                    $"{bestScore.Accuracy:F2}% · {bestScore.MaxCombo}x",
+                    new Vector2(scoreX, rect.Y + rect.Height - 28f),
+                    12,
+                    theme.TextMuted);
+            }
+            else
+            {
+                _fonts.DrawText(
+                    $"{map.Objects.Count} objetos",
+                    new Vector2(rect.X + 14f, rect.Y + rect.Height - 46f),
+                    13,
+                    theme.TextMuted);
+                _fonts.DrawText(
+                    "Sem recorde local",
+                    new Vector2(rect.X + 14f, rect.Y + rect.Height - 27f),
+                    12,
+                    UiTheme.WithAlpha(theme.TextMuted, 0.75f));
+            }
+        }
+        else
+        {
+            _fonts.DrawText("Indisponível", new Vector2(rect.X + 14f, rect.Y + rect.Height - 34f), 13, theme.TextMuted);
+        }
+
+        return clicked;
+    }
+
+    private void DrawStatPill(Rectangle rect, string label, string value, UiTheme theme)
+    {
+        float round = UiPrimitives.ComputeRoundness(rect, 10f);
+        Color fill = theme.IsLightMode
+            ? UiTheme.LerpColor(theme.PanelFill, theme.BackgroundBase, 0.35f)
+            : UiTheme.LerpColor(theme.BackgroundBase, theme.PanelFill, 0.55f);
+        Raylib.DrawRectangleRounded(rect, round, 8, fill);
+        Raylib.DrawRectangleRoundedLinesEx(rect, round, 8, 1.0f, theme.PanelBorder);
+
+        _fonts.DrawTextCentered(
+            label,
+            new Vector2(rect.X + rect.Width * 0.5f, rect.Y + 13f),
+            10,
+            theme.TextMuted,
+            bold: true);
+        _fonts.DrawTextCentered(
+            value,
+            new Vector2(rect.X + rect.Width * 0.5f, rect.Y + 30f),
+            15,
+            theme.TextPrimary,
+            bold: true);
+    }
+
+    private float DrawInfoPill(float x, float y, string text, Color accent, UiTheme theme)
+    {
+        Vector2 size = _fonts.MeasureText(text, 13, bold: true);
+        float w = size.X + 20f;
+        float h = 28f;
+        Rectangle r = new(x, y, w, h);
+        Raylib.DrawRectangleRounded(r, 0.48f, 8, UiTheme.WithAlpha(accent, theme.IsLightMode ? 0.12f : 0.20f));
+        Raylib.DrawRectangleRoundedLinesEx(r, 0.48f, 8, 1.1f, UiTheme.WithAlpha(accent, 0.75f));
+        _fonts.DrawTextCentered(
+            text,
+            new Vector2(r.X + w * 0.5f, r.Y + h * 0.5f),
+            13,
+            theme.IsLightMode ? theme.TextPrimary : accent,
+            bold: true);
+        return w;
+    }
+
+    private void RenderAnalyzingModal(int screenW, int screenH, UiTheme theme)
+    {
+        string stage;
+        float progress;
+        JobKind kind;
+        lock (_jobLock)
+        {
+            if (_activeJob is null)
+                return;
+            stage = _activeJob.StageName;
+            progress = Math.Clamp(_activeJob.Progress01, 0f, 1f);
+            kind = _activeJob.Kind;
+        }
+
+        Color backdrop = theme.IsLightMode
+            ? new Color(235, 240, 248, 180)
+            : new Color(4, 7, 14, 195);
+        Raylib.DrawRectangle(0, 0, screenW, screenH, backdrop);
+
+        float cardW = Math.Clamp(screenW * 0.40f, 380f, 500f);
+        float cardH = 196f;
+        Rectangle card = new((screenW - cardW) * 0.5f, (screenH - cardH) * 0.5f, cardW, cardH);
+
+        UiPrimitives.DrawGlassPanel(card, theme, radius: 18f, highlighted: true);
+
+        string title = kind == JobKind.Import ? "Importando & Analisando MP3" : "Regerando Mapas";
+        _fonts.DrawTextCentered(title, new Vector2(card.X + cardW * 0.5f, card.Y + 40f), 22, theme.TextPrimary, bold: true);
+
+        string safeStage = _fonts.TruncateWithEllipsis(stage, 15, cardW - 60f);
+        _fonts.DrawTextCentered(safeStage, new Vector2(card.X + cardW * 0.5f, card.Y + 78f), 15, theme.PrimaryAccent, bold: true);
+
+        // Progress bar
+        float barW = cardW - 72f;
+        float barH = 14f;
+        float barX = card.X + 36f;
+        float barY = card.Y + 114f;
+        Rectangle barTrack = new(barX, barY, barW, barH);
+        Raylib.DrawRectangleRounded(barTrack, 0.5f, 8, UiTheme.WithAlpha(theme.PanelBorder, 0.45f));
+
+        float fillW = MathF.Max(barH, barW * progress);
+        if (progress > 0.005f)
+        {
+            Color fillCol = UiTheme.LerpColor(theme.PrimaryAccent, theme.SecondaryAccent, progress);
+            Raylib.DrawRectangleRounded(new Rectangle(barX, barY, fillW, barH), 0.5f, 8, fillCol);
+            if (theme.IsGlossyAero)
+            {
+                Raylib.DrawRectangleRounded(
+                    new Rectangle(barX + 2f, barY + 2f, MathF.Max(4f, fillW - 4f), barH * 0.44f),
+                    0.5f,
+                    6,
+                    new Color(255, 255, 255, 64));
+            }
+        }
+
+        int pct = (int)MathF.Round(progress * 100f);
+        _fonts.DrawTextCentered($"{pct}%", new Vector2(card.X + cardW * 0.5f, card.Y + 152f), 15, theme.TextMuted, bold: true);
+    }
+
+    private void DrawCoverThumbnail(Rectangle rect, LibrarySongEntry entry, UiTheme theme, bool spinWhenPlaying)
+    {
+        Texture2D? tex = GetOrLoadThumbnail(entry);
+        float round = UiPrimitives.ComputeRoundness(rect, 10f);
+
+        if (tex is { } validTex && validTex.Id != 0 && Raylib.IsTextureValid(validTex))
+        {
+            // Center-crop square from cover texture
+            float size = MathF.Min(validTex.Width, validTex.Height);
+            Rectangle src = new((validTex.Width - size) * 0.5f, (validTex.Height - size) * 0.5f, size, size);
+            Raylib.DrawTexturePro(validTex, src, rect, Vector2.Zero, 0f, Color.White);
+            Raylib.DrawRectangleRoundedLinesEx(rect, round, 8, 1.2f, theme.PanelBorder);
+            return;
+        }
+
+        // Sleek geometric vinyl / sound emblem fallback
+        Color bg = UiTheme.LerpColor(theme.BackgroundBase, theme.PrimaryAccent, theme.IsLightMode ? 0.08f : 0.16f);
+        Raylib.DrawRectangleRounded(rect, round, 8, bg);
+        Raylib.DrawRectangleRoundedLinesEx(rect, round, 8, 1.1f, theme.PanelBorder);
+
+        Vector2 center = new(rect.X + rect.Width * 0.5f, rect.Y + rect.Height * 0.5f);
+        float outerR = rect.Width * 0.36f;
+        float angleDeg = spinWhenPlaying ? (float)(_animTimeSec * 48.0 % 360.0) : 0f;
+
+        Raylib.DrawCircleV(center, outerR, UiTheme.WithAlpha(theme.PrimaryAccent, theme.IsLightMode ? 0.14f : 0.22f));
+        Raylib.DrawRing(center, outerR - 3f, outerR, angleDeg, angleDeg + 275f, 28, theme.PrimaryAccent);
+        Raylib.DrawRing(center, outerR * 0.45f, outerR * 0.58f, -angleDeg, -angleDeg + 230f, 20, theme.SecondaryAccent);
+        Raylib.DrawCircleV(center, outerR * 0.18f, theme.TextPrimary);
+    }
+
+    private Texture2D? GetOrLoadThumbnail(LibrarySongEntry entry)
+    {
+        if (entry.IsBuiltInDemo || !entry.Metadata.HasCoverArt || string.IsNullOrWhiteSpace(entry.CoverFilePath))
+            return null;
+
+        if (_thumbnailCache.TryGetValue(entry.Metadata.SongId, out Texture2D cached))
+            return cached;
+
+        if (!File.Exists(entry.CoverFilePath))
+            return null;
+
+        try
+        {
+            byte[] bytes = File.ReadAllBytes(entry.CoverFilePath);
+            if (!TryLoadImageFromBytes(bytes, out Image img))
+                return null;
+
+            try
+            {
+                if (img.Width > 256 || img.Height > 256)
+                {
+                    float scale = 256f / Math.Max(img.Width, img.Height);
+                    int targetW = Math.Max(16, (int)MathF.Round(img.Width * scale));
+                    int targetH = Math.Max(16, (int)MathF.Round(img.Height * scale));
+                    Raylib.ImageResize(ref img, targetW, targetH);
+                }
+
+                Texture2D tex = Raylib.LoadTextureFromImage(img);
+                if (tex.Id == 0 || !Raylib.IsTextureValid(tex))
+                    return null;
+
+                Raylib.SetTextureFilter(tex, TextureFilter.Bilinear);
+                Raylib.SetTextureWrap(tex, TextureWrap.Clamp);
+
+                while (_thumbnailCache.Count >= MaxCachedThumbnails && _thumbnailCacheOrder.Count > 0)
+                {
+                    string oldestId = _thumbnailCacheOrder.Dequeue();
+                    if (_thumbnailCache.Remove(oldestId, out Texture2D oldTex) && oldTex.Id != 0 && Raylib.IsTextureValid(oldTex))
+                        Raylib.UnloadTexture(oldTex);
+                }
+
+                _thumbnailCache[entry.Metadata.SongId] = tex;
+                _thumbnailCacheOrder.Enqueue(entry.Metadata.SongId);
+                return tex;
+            }
+            finally
+            {
+                Raylib.UnloadImage(img);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void EnsureBlurredBackground(LibrarySongEntry entry)
+    {
+        if (string.Equals(_blurredSongId, entry.Metadata.SongId, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        _blurredSongId = entry.Metadata.SongId;
+        _hasBlurredBg = false;
+
+        if (entry.IsBuiltInDemo || !entry.Metadata.HasCoverArt || string.IsNullOrWhiteSpace(entry.CoverFilePath) || !File.Exists(entry.CoverFilePath))
+            return;
+
+        if (!Raylib.IsShaderValid(_shaders.BlurShader))
+            return;
+
+        try
+        {
+            byte[] bytes = File.ReadAllBytes(entry.CoverFilePath);
+            if (!TryLoadImageFromBytes(bytes, out Image img))
+                return;
+
+            Texture2D srcTex;
+            try
+            {
+                srcTex = Raylib.LoadTextureFromImage(img);
+            }
+            finally
+            {
+                Raylib.UnloadImage(img);
+            }
+
+            if (srcTex.Id == 0 || !Raylib.IsTextureValid(srcTex))
+                return;
+
+            try
+            {
+                Raylib.SetTextureFilter(srcTex, TextureFilter.Bilinear);
+                Raylib.SetTextureWrap(srcTex, TextureWrap.Clamp);
+
+                if (!EnsureBlurRenderTargets())
+                    return;
+
+                Vector2 res = new(BlurTargetWidth, BlurTargetHeight);
+
+                // Aspect-fill crop from source cover texture into 16:9 blur target
+                float texAspect = (float)srcTex.Width / srcTex.Height;
+                float dstAspect = (float)BlurTargetWidth / BlurTargetHeight;
+                Rectangle cropSrc;
+                if (texAspect > dstAspect)
+                {
+                    float w = srcTex.Height * dstAspect;
+                    cropSrc = new Rectangle((srcTex.Width - w) * 0.5f, 0f, w, srcTex.Height);
+                }
+                else
+                {
+                    float h = srcTex.Width / dstAspect;
+                    cropSrc = new Rectangle(0f, (srcTex.Height - h) * 0.5f, srcTex.Width, h);
+                }
+
+                Rectangle fullDst = new(0f, 0f, BlurTargetWidth, BlurTargetHeight);
+                Rectangle fullSrc = new(0f, 0f, BlurTargetWidth, BlurTargetHeight);
+
+                // Even number of FBO passes (4 passes: H -> V -> H -> V) preserves upright V=0 orientation for DrawFullScreenBackdrop.
+                RunBlurPass(_blurTargetA, srcTex, cropSrc, fullDst, new Vector2(1f, 0f), res, 3.2f);
+                RunBlurPass(_blurTargetB, _blurTargetA.Texture, fullSrc, fullDst, new Vector2(0f, 1f), res, 3.2f);
+                RunBlurPass(_blurTargetA, _blurTargetB.Texture, fullSrc, fullDst, new Vector2(1f, 0f), res, 4.5f);
+                RunBlurPass(_blurTargetB, _blurTargetA.Texture, fullSrc, fullDst, new Vector2(0f, 1f), res, 4.5f);
+
+                _hasBlurredBg = true;
+            }
+            finally
+            {
+                Raylib.UnloadTexture(srcTex);
+            }
+        }
+        catch
+        {
+            _hasBlurredBg = false;
+        }
+    }
+
+    private bool EnsureBlurRenderTargets()
+    {
+        if (_blurTargetsCreated)
+            return Raylib.IsRenderTextureValid(_blurTargetA) && Raylib.IsRenderTextureValid(_blurTargetB);
+
+        _blurTargetA = Raylib.LoadRenderTexture(BlurTargetWidth, BlurTargetHeight);
+        _blurTargetB = Raylib.LoadRenderTexture(BlurTargetWidth, BlurTargetHeight);
+        if (!Raylib.IsRenderTextureValid(_blurTargetA) || !Raylib.IsRenderTextureValid(_blurTargetB))
+        {
+            if (Raylib.IsRenderTextureValid(_blurTargetA)) Raylib.UnloadRenderTexture(_blurTargetA);
+            if (Raylib.IsRenderTextureValid(_blurTargetB)) Raylib.UnloadRenderTexture(_blurTargetB);
+            return false;
+        }
+
+        Raylib.SetTextureFilter(_blurTargetA.Texture, TextureFilter.Bilinear);
+        Raylib.SetTextureWrap(_blurTargetA.Texture, TextureWrap.Clamp);
+        Raylib.SetTextureFilter(_blurTargetB.Texture, TextureFilter.Bilinear);
+        Raylib.SetTextureWrap(_blurTargetB.Texture, TextureWrap.Clamp);
+        _blurTargetsCreated = true;
+        return true;
+    }
+
+    private void RunBlurPass(
+        RenderTexture2D target,
+        Texture2D source,
+        Rectangle srcRect,
+        Rectangle dstRect,
+        Vector2 direction,
+        Vector2 resolution,
+        float radius)
+    {
+        _shaders.SetBlurUniforms(direction, resolution, radius);
+        Raylib.BeginTextureMode(target);
+        Raylib.ClearBackground(Color.Black);
+        Raylib.BeginShaderMode(_shaders.BlurShader);
+        Raylib.DrawTexturePro(source, srcRect, dstRect, Vector2.Zero, 0f, Color.White);
+        Raylib.EndShaderMode();
+        Raylib.EndTextureMode();
+    }
+
+    private static bool TryLoadImageFromBytes(byte[] bytes, out Image image)
+    {
+        image = default;
+        if (bytes is null || bytes.Length < 8)
+            return false;
+
+        string[] extsToTry;
+        if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+            extsToTry = [".png"];
+        else if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+            extsToTry = [".jpg"];
+        else if (bytes[0] == 0x42 && bytes[1] == 0x4D)
+            extsToTry = [".bmp"];
+        else
+            extsToTry = [".jpg", ".png", ".bmp"];
+
+        foreach (string ext in extsToTry)
+        {
+            try
+            {
+                Image candidate = Raylib.LoadImageFromMemory(ext, bytes);
+                if (Raylib.IsImageValid(candidate) && candidate.Width > 0 && candidate.Height > 0)
+                {
+                    image = candidate;
+                    return true;
+                }
+                Raylib.UnloadImage(candidate);
+            }
+            catch
+            {
+                // Try next signature.
+            }
+        }
+
+        return false;
+    }
+
+    private void CacheAudio(string songId, CachedSongAudio audio)
+    {
+        if (!_audioCache.ContainsKey(songId))
+        {
+            while (_audioCache.Count >= MaxCachedAudioEntries && _audioCacheOrder.Count > 0)
+            {
+                string evictId = _audioCacheOrder.Dequeue();
+                if (!string.Equals(evictId, _selectedSongId, StringComparison.OrdinalIgnoreCase))
+                    _audioCache.Remove(evictId);
+            }
+            _audioCacheOrder.Enqueue(songId);
+        }
+
+        _audioCache[songId] = audio;
+    }
+
+    private bool IsBackgroundJobRunning()
+    {
+        lock (_jobLock)
+            return _activeJob is not null;
+    }
+
+    private void UpdateJobProgress(BackgroundJobState job, string stageName, float progress01)
+    {
+        lock (_jobLock)
+        {
+            job.StageName = stageName;
+            job.Progress01 = Math.Clamp(progress01, 0f, 1f);
+        }
+    }
+
+    private void ShowToast(string message, bool isError)
+    {
+        _toastMessage = message;
+        _toastIsError = isError;
+        _toastTimerSec = ToastDurationSec;
+    }
+
+    private static string TranslateStageName(string rawStage)
+    {
+        if (rawStage.Contains("Spectrum", StringComparison.OrdinalIgnoreCase))
+            return "Separando Harmonia / Percussão...";
+        if (rawStage.Contains("Tempo", StringComparison.OrdinalIgnoreCase))
+            return "Detectando BPM e Batidas...";
+        if (rawStage.Contains("Easy", StringComparison.OrdinalIgnoreCase))
+            return "Gerando Dificuldade Easy...";
+        if (rawStage.Contains("Normal", StringComparison.OrdinalIgnoreCase))
+            return "Gerando Dificuldade Normal...";
+        if (rawStage.Contains("Hard", StringComparison.OrdinalIgnoreCase))
+            return "Gerando Dificuldade Hard...";
+        if (rawStage.Contains("Complete", StringComparison.OrdinalIgnoreCase))
+            return "Finalizando Mapas...";
+        return rawStage;
+    }
+
+    private static string FormatBpmLabel(BeatmapSetMetadata metadata)
+    {
+        double min = metadata.MinBpm > 1.0 ? metadata.MinBpm : 120.0;
+        double max = metadata.MaxBpm > 1.0 ? metadata.MaxBpm : min;
+        if (Math.Abs(max - min) < 1.5)
+            return $"{(int)Math.Round(min)} BPM";
+        return $"{(int)Math.Round(min)}–{(int)Math.Round(max)} BPM";
+    }
+
+    private static float ComputeEnergy(ReadOnlySpan<float> spectrum32)
+    {
+        float sum = 0f;
+        const int count = 12;
+        for (int i = 0; i < count && i < spectrum32.Length; i++)
+            sum += spectrum32[i];
+        return Math.Clamp(sum / count * 1.35f, 0f, 1.25f);
+    }
+
+    private static string TrimErrorMessage(string msg)
+    {
+        if (string.IsNullOrWhiteSpace(msg))
+            return "erro desconhecido";
+        string singleLine = msg.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return singleLine.Length > 72 ? singleLine[..69] + "..." : singleLine;
+    }
+
+    private static void DrawPlayTriangle(Vector2 center, float radius, Color color)
+    {
+        // Visual CCW winding in screen space (+Y down): top-left -> bottom-left -> right tip
+        Vector2 v0 = new(center.X - radius * 0.55f, center.Y - radius * 0.85f);
+        Vector2 v1 = new(center.X - radius * 0.55f, center.Y + radius * 0.85f);
+        Vector2 v2 = new(center.X + radius * 0.92f, center.Y);
+        Raylib.DrawTriangle(v0, v1, v2, color);
+    }
+
+    private static void DrawGearIcon(Vector2 center, float radius, Color color)
+    {
+        for (int i = 0; i < 8; i++)
+        {
+            float rad = i * (MathF.PI / 4f);
+            Vector2 dir = new(MathF.Cos(rad), MathF.Sin(rad));
+            Raylib.DrawLineEx(center + dir * (radius * 0.65f), center + dir * (radius * 1.18f), 2.1f, color);
+        }
+        Raylib.DrawRing(center, radius * 0.42f, radius * 0.78f, 0f, 360f, 18, color);
+    }
+
+    private static void ComputeLayout(int screenW, int screenH, out MenuLayout layout)
+    {
+        float margin = Math.Clamp(screenW * 0.018f, 16f, 28f);
+        float topH = 68f;
+        float topY = margin;
+        Rectangle topBar = new(margin, topY, screenW - margin * 2f, topH);
+
+        float settingsW = 108f;
+        float importW = 148f;
+        float rightGap = 10f;
+
+        Rectangle settingsBtn = new(topBar.X + topBar.Width - 14f - settingsW, topBar.Y + 13f, settingsW, 42f);
+        Rectangle importBtn = new(settingsBtn.X - rightGap - importW, topBar.Y + 13f, importW, 42f);
+
+        float brandReserve = 248f;
+        float availableMid = importBtn.X - (topBar.X + brandReserve) - rightGap;
+        float dropW = availableMid >= 420f ? Math.Clamp(availableMid * 0.36f, 115f, 210f) : 0f;
+        Rectangle dropHint = dropW > 0f
+            ? new Rectangle(importBtn.X - rightGap - dropW, topBar.Y + 15f, dropW, 38f)
+            : new Rectangle(0f, 0f, 0f, 0f);
+
+        float searchMaxX = (dropW > 0f ? dropHint.X : importBtn.X) - rightGap;
+        float searchX = topBar.X + brandReserve;
+        float searchW = MathF.Max(140f, searchMaxX - searchX);
+        Rectangle searchBox = new(searchX, topBar.Y + 14f, searchW, 40f);
+
+        float bodyY = topBar.Y + topBar.Height + 16f;
+        float bodyH = MathF.Max(280f, screenH - bodyY - margin);
+        float colGap = 18f;
+        float leftW = Math.Clamp((screenW - margin * 2f) * 0.355f, 300f, 450f);
+        Rectangle leftPanel = new(margin, bodyY, leftW, bodyH);
+        Rectangle rightPanel = new(margin + leftW + colGap, bodyY, screenW - margin * 2f - leftW - colGap, bodyH);
+
+        bool isCompact = screenH < 670 || screenW < 1080;
+        layout = new MenuLayout(topBar, searchBox, dropHint, importBtn, settingsBtn, leftPanel, rightPanel, isCompact);
+    }
+
+    private sealed record MenuLayout(
+        Rectangle TopBar,
+        Rectangle SearchBox,
+        Rectangle DropHintBadge,
+        Rectangle ImportButton,
+        Rectangle SettingsButton,
+        Rectangle LeftPanel,
+        Rectangle RightPanel,
+        bool IsCompact);
+
+    private sealed class CachedSongAudio(
+        float[] stereoPcm,
+        int sampleRate,
+        float[]? monoDsp44100,
+        SpectralFeatures? features,
+        TempoAnalysisResult? tempo)
+    {
+        public float[] StereoPcm { get; } = stereoPcm;
+        public int SampleRate { get; } = sampleRate;
+        public float[]? MonoDsp44100 { get; } = monoDsp44100;
+        public SpectralFeatures? Features { get; } = features;
+        public TempoAnalysisResult? Tempo { get; } = tempo;
+    }
+
+    private sealed record PreviewDecodeResult(string SongId, DecodedMp3? Decoded, string? ErrorMessage);
+
+    private enum JobKind
+    {
+        Import,
+        Regenerate
+    }
+
+    private sealed class BackgroundJobState
+    {
+        public JobKind Kind { get; init; }
+        public string? SourcePath { get; init; }
+        public LibrarySongEntry? TargetEntry { get; init; }
+        public string StageName { get; set; } = string.Empty;
+        public float Progress01 { get; set; }
+        public bool Completed { get; set; }
+        public string? ErrorMessage { get; set; }
+        public DecodedMp3? Decoded { get; set; }
+        public BeatmapGenerationResult? Generated { get; set; }
+        public Dictionary<DifficultyPreset, Beatmap>? RegeneratedBeatmaps { get; set; }
+        public CachedSongAudio? RegenCachedAudio { get; set; }
+    }
+}
