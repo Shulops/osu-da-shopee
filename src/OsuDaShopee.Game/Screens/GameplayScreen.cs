@@ -1,0 +1,1452 @@
+using System.Numerics;
+using OsuDaShopee.Audio;
+using OsuDaShopee.Core.Beatmaps;
+using OsuDaShopee.Core.Gameplay;
+using OsuDaShopee.Core.Math;
+using OsuDaShopee.Core.Settings;
+using OsuDaShopee.Game.Platform;
+using OsuDaShopee.Game.Rendering;
+using Raylib_cs;
+
+namespace OsuDaShopee.Game.Screens;
+
+public sealed class GameplayContext
+{
+    public required BeatmapSetMetadata Metadata { get; init; }
+    public required Beatmap Beatmap { get; init; }
+    public required float[] StereoPcm { get; init; }
+    public required int SampleRate { get; init; }
+    public Texture2D? BlurredBackgroundTexture { get; init; }
+    public Action<PlayScoreRecord>? OnCompleted { get; init; }
+    public Action? OnExitToMenu { get; init; }
+    public Action? OnOpenSettings { get; init; }
+}
+
+/// <summary>
+/// Borderless, open-playfield osu!standard gameplay screen with reverse-order SDF object rendering,
+/// depth-buffered slider FBOs, pre-allocated particle/popup pools, edge-pinned HUD, and smooth pause/resume.
+/// </summary>
+public sealed class GameplayScreen : IGameScreen
+{
+    private const double LeadInStartMs = -1800.0;
+    private const double CompletionOutroSec = 1.2;
+    private const double HitFadeOutMs = 220.0;
+    private const double ShakeDurationMs = 140.0;
+    private const int ParticlePoolSize = 128;
+    private const int PopupPoolSize = 32;
+    private const int ErrorTickPoolSize = 48;
+    private const float ErrorTickLifetimeSec = 3.5f;
+    private const float FollowExpandTarget = 2.20f;
+
+    private static readonly string[] PreCachedComboNumbers = BuildComboNumberCache(128);
+    private static readonly Vector2 SpinnerCenter = new(256f, 192f);
+
+    private readonly GameplayContext _context;
+    private readonly AudioEngine _audio;
+    private readonly UserSettings _settings;
+    private readonly ThemeManager _themes;
+    private readonly ShaderLibrary _shaders;
+    private readonly FontManager _fonts;
+    private readonly SliderRenderer _sliders;
+    private readonly CursorTrailRenderer _cursorTrail;
+    private readonly InputManager _input;
+    private readonly ScreenManager _screens;
+
+    private readonly PauseOverlay _pauseOverlay;
+    private readonly FailOverlay _failOverlay;
+
+    private readonly HitObject[] _sortedObjects;
+    private readonly bool[] _wasCompleted;
+    private readonly float[] _sliderFollowScales;
+    private readonly int[] _newlyCompletedIndices = new int[32];
+    private int _newlyCompletedCount;
+    private readonly List<HitEvent> _hitEvents = new(32);
+    private readonly Particle[] _particles = new Particle[ParticlePoolSize];
+    private readonly JudgmentPopup[] _popups = new JudgmentPopup[PopupPoolSize];
+    private readonly ErrorTick[] _errorTicks = new ErrorTick[ErrorTickPoolSize];
+    private readonly float[] _spectrumBars = new float[32];
+
+    private readonly float _circleRadius;
+    private readonly double _preemptMs;
+    private readonly double _fadeInMs;
+    private readonly double _w300;
+    private readonly double _w100;
+    private readonly double _w50;
+    private readonly double _mapEndMs;
+
+    private GameplaySession _session;
+    private PlayfieldTransform _playfield;
+    private int _lastScreenW;
+    private int _lastScreenH;
+    private VisualThemeId _lastThemeId;
+
+    private bool _isPaused;
+    private bool _isFailed;
+    private bool _completedTriggered;
+    private double _finishOutroSec;
+    private double _bgTimeSec;
+    private double _pauseTimeMs;
+    private double _resumeBannerUntilMs = double.NegativeInfinity;
+    private double _resumeTotalRewindMs;
+    private double _sliderSlideCooldownSec;
+
+    private double _smoothedHp = 100.0;
+    private double _displayedScore;
+    private float _comboPopTimer;
+    private int _lastObservedCombo;
+    private float _comboBurstTimer;
+    private int _comboBurstVal;
+    private string _comboBurstText = string.Empty;
+
+    private int _particleCursor;
+    private int _popupCursor;
+    private int _errorTickCursor;
+    private float _smoothedErrorMeanMs;
+
+    // Cached HUD strings to eliminate per-frame string allocations on steady frames
+    private long _cachedScore = -1;
+    private string _cachedScoreStr = "00,000,000";
+    private int _cachedAccBasis = -1;
+    private string _cachedAccStr = "100.00%";
+    private int _cachedCombo = -1;
+    private string _cachedComboStr = "0x";
+    private int _cachedCurSec = -1;
+    private int _cachedTotalSec = -1;
+    private string _cachedTimeStr = "00:00 / 00:00";
+    private int _cachedRpm = -1;
+    private string _cachedRpmStr = "0 RPM";
+    private int _cachedBonusSpins = -1;
+    private string _cachedBonusStr = string.Empty;
+    private int _lastKey1Code = int.MinValue;
+    private int _lastKey2Code = int.MinValue;
+    private string _cachedKey1Label = "Z";
+    private string _cachedKey2Label = "X";
+    private readonly int[] _cachedKeyCounts = [-1, -1, -1, -1];
+    private readonly string[] _cachedKeyCountStrs = ["0", "0", "0", "0"];
+
+    public GameplayScreen(
+        GameplayContext context,
+        AudioEngine audio,
+        UserSettings settings,
+        ThemeManager themes,
+        ShaderLibrary shaders,
+        FontManager fonts,
+        SliderRenderer sliders,
+        CursorTrailRenderer cursorTrail,
+        InputManager input,
+        ScreenManager screens)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(audio);
+        ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(themes);
+        ArgumentNullException.ThrowIfNull(shaders);
+        ArgumentNullException.ThrowIfNull(fonts);
+        ArgumentNullException.ThrowIfNull(sliders);
+        ArgumentNullException.ThrowIfNull(cursorTrail);
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(screens);
+
+        _context = context;
+        _audio = audio;
+        _settings = settings;
+        _themes = themes;
+        _shaders = shaders;
+        _fonts = fonts;
+        _sliders = sliders;
+        _cursorTrail = cursorTrail;
+        _input = input;
+        _screens = screens;
+
+        _pauseOverlay = new PauseOverlay(themes, fonts, audio, settings);
+        _failOverlay = new FailOverlay(themes, fonts, audio);
+
+        _sortedObjects = SortObjectsStable(context.Beatmap.Objects);
+        _wasCompleted = new bool[_sortedObjects.Length];
+        _sliderFollowScales = new float[_sortedObjects.Length];
+        Array.Fill(_sliderFollowScales, 1.0f);
+
+        _circleRadius = DifficultyMetrics.CircleRadiusOsuPx(context.Beatmap.Cs);
+        _preemptMs = DifficultyMetrics.PreemptMs(context.Beatmap.Ar);
+        _fadeInMs = DifficultyMetrics.FadeInMs(context.Beatmap.Ar);
+        (_w300, _w100, _w50, _) = DifficultyMetrics.HitWindowsMs(context.Beatmap.Od);
+
+        double maxObjEnd = 1000.0;
+        for (int i = 0; i < _sortedObjects.Length; i++)
+        {
+            double end = Math.Max(_sortedObjects[i].StartTimeMs, _sortedObjects[i].EndTimeMs);
+            if (end > maxObjEnd)
+                maxObjEnd = end;
+        }
+        _mapEndMs = Math.Max(maxObjEnd, context.Metadata.DurationMs);
+
+        _session = new GameplaySession(context.Beatmap, settings.NoFailEnabled);
+        _playfield = PlayfieldTransform.Create(1280f, 720f);
+    }
+
+    public void OnEnter()
+    {
+        _lastScreenW = Math.Max(1, Raylib.GetScreenWidth());
+        _lastScreenH = Math.Max(1, Raylib.GetScreenHeight());
+        _playfield = PlayfieldTransform.Create(_lastScreenW, _lastScreenH);
+        _lastThemeId = _themes.Current.Id;
+        _sliders.InvalidateAll();
+
+        RestartTrack();
+    }
+
+    public void OnExit()
+    {
+        _input.ExitGameplay();
+        _sliders.InvalidateAll();
+    }
+
+    public void Update(double dtSec)
+    {
+        double safeDtSec = double.IsFinite(dtSec) && dtSec > 0.0 ? Math.Min(dtSec, 0.05) : 0.0;
+        _bgTimeSec += safeDtSec;
+
+        int screenW = Math.Max(1, Raylib.GetScreenWidth());
+        int screenH = Math.Max(1, Raylib.GetScreenHeight());
+        EnsureViewportAndThemeSynced(screenW, screenH);
+
+        _audio.ApplySettings(_settings);
+
+        if (_isFailed)
+        {
+            FailAction failAction = _failOverlay.Update(safeDtSec);
+            if (failAction == FailAction.Retry)
+                RestartTrack();
+            else if (failAction == FailAction.Quit)
+                ExitToMenu();
+            return;
+        }
+
+        if (_isPaused)
+        {
+            PauseAction pauseAction = _pauseOverlay.Update(safeDtSec);
+            switch (pauseAction)
+            {
+                case PauseAction.Resume:
+                    BeginResumeFromPause();
+                    break;
+                case PauseAction.Retry:
+                    RestartTrack();
+                    break;
+                case PauseAction.Settings:
+                    _context.OnOpenSettings?.Invoke();
+                    break;
+                case PauseAction.Quit:
+                    ExitToMenu();
+                    break;
+            }
+            return;
+        }
+
+        if (_settings.RetryKey > 0 && Raylib.IsKeyPressed((KeyboardKey)_settings.RetryKey))
+        {
+            RestartTrack();
+            return;
+        }
+
+        if (!_session.IsFinished && IsPauseKeyPressed())
+        {
+            PauseGame();
+            return;
+        }
+
+        _audio.UpdateClock(safeDtSec * 1000.0);
+        double currentTimeMs = _audio.Clock.CurrentTimeMs;
+
+        GameplayInputState input = _input.SampleGameplayInput(_settings, _playfield, screenW, screenH);
+        _cursorTrail.Push(_input.VirtualCursorScreenPos, _bgTimeSec);
+
+        if (!_session.IsFinished)
+        {
+            _session.Update(currentTimeMs, input, _hitEvents);
+            ProcessHitEventsAndStates(safeDtSec, _themes.Current);
+
+            if (_session.IsFailed)
+            {
+                TriggerFail(currentTimeMs);
+                return;
+            }
+        }
+        else if (!_completedTriggered)
+        {
+            _finishOutroSec += safeDtSec;
+            if (_finishOutroSec >= CompletionOutroSec)
+            {
+                CompleteAndTransitionToResults();
+                return;
+            }
+        }
+
+        UpdateAnimationsAndPools(safeDtSec, currentTimeMs);
+    }
+
+    public void Render()
+    {
+        UiTheme theme = _themes.Current;
+        int screenW = Math.Max(1, Raylib.GetScreenWidth());
+        int screenH = Math.Max(1, Raylib.GetScreenHeight());
+        EnsureViewportAndThemeSynced(screenW, screenH);
+
+        // 1. Edge-to-edge full-screen backdrop (ZERO playfield border or frame!)
+        float energy = ScreenUiHelper.ComputeSpectrumEnergy(_audio, _spectrumBars);
+        ScreenUiHelper.DrawFullScreenBackdrop(
+            _context.BlurredBackgroundTexture,
+            _shaders,
+            theme,
+            (float)_bgTimeSec,
+            energy,
+            _settings.BackgroundDim,
+            screenW,
+            screenH);
+
+        double tMs = _audio.Clock.CurrentTimeMs;
+
+        // 2. Hit Objects in reverse start-time order so earliest/next object is always on top!
+        for (int i = _sortedObjects.Length - 1; i >= 0; i--)
+        {
+            HitObject obj = _sortedObjects[i];
+            ObjectRuntimeState state = _session.ObjectStates[i];
+
+            if (obj is Spinner spinner)
+            {
+                RenderSpinner(spinner, state, tMs, theme);
+                continue;
+            }
+
+            if (tMs < obj.StartTimeMs - _preemptMs)
+                continue;
+
+            if (state.IsCompleted && (tMs < state.CompletedTimeMs || tMs - state.CompletedTimeMs > HitFadeOutMs))
+                continue;
+
+            float fadeAlpha = ComputeObjectAlpha(obj.StartTimeMs, state, tMs);
+            if (fadeAlpha <= 0.004f)
+                continue;
+
+            if (obj is HitCircle circle)
+                RenderHitCircle(circle, state, tMs, fadeAlpha, theme);
+            else if (obj is Slider slider)
+                RenderSlider(i, slider, state, tMs, fadeAlpha, theme);
+        }
+
+        // 3. Feedback particles & judgment popups
+        RenderParticles(theme);
+        RenderJudgmentPopups(theme);
+
+        // 4. Edge-pinned modern HUD (no playfield borders!)
+        RenderHud(tMs, theme, screenW, screenH);
+
+        // 5. Resume rewind indicator if active
+        if (!_isPaused && !_isFailed && _resumeTotalRewindMs > 1.0 && tMs < _resumeBannerUntilMs)
+            RenderResumeCountdown(tMs, theme, screenW, screenH);
+
+        // 6. Custom gameplay cursor (when not paused/failed) or modal overlays
+        if (!_isPaused && !_isFailed)
+        {
+            _cursorTrail.Draw(
+                _input.VirtualCursorScreenPos,
+                _bgTimeSec,
+                _settings.CursorSize,
+                _settings.CursorTrailEnabled,
+                theme);
+        }
+        else if (_isPaused)
+        {
+            _pauseOverlay.Render();
+        }
+        else if (_isFailed)
+        {
+            _failOverlay.Render();
+        }
+    }
+
+    private void RestartTrack()
+    {
+        _session = new GameplaySession(_context.Beatmap, _settings.NoFailEnabled);
+        _hitEvents.Clear();
+        Array.Clear(_wasCompleted);
+        Array.Fill(_sliderFollowScales, 1.0f);
+        Array.Clear(_particles);
+        Array.Clear(_popups);
+        Array.Clear(_errorTicks);
+
+        _particleCursor = 0;
+        _popupCursor = 0;
+        _errorTickCursor = 0;
+        _smoothedErrorMeanMs = 0f;
+
+        _isPaused = false;
+        _isFailed = false;
+        _completedTriggered = false;
+        _finishOutroSec = 0.0;
+        _resumeBannerUntilMs = double.NegativeInfinity;
+        _resumeTotalRewindMs = 0.0;
+        _sliderSlideCooldownSec = 0.0;
+
+        _smoothedHp = 100.0;
+        _displayedScore = 0.0;
+        _comboPopTimer = 0f;
+        _lastObservedCombo = 0;
+        _comboBurstTimer = 0f;
+        _comboBurstVal = 0;
+        _comboBurstText = string.Empty;
+
+        _cachedScore = -1;
+        _cachedAccBasis = -1;
+        _cachedCombo = -1;
+        _cachedCurSec = -1;
+        _cachedTotalSec = -1;
+        _cachedRpm = -1;
+        _cachedBonusSpins = -1;
+        Array.Fill(_cachedKeyCounts, -1);
+
+        _cursorTrail.Reset();
+        _input.Reset();
+        Vector2 startPos = _input.IsInGameplayMode ? _input.VirtualCursorScreenPos : Raylib.GetMousePosition();
+        _input.EnterGameplay(_settings, startPos);
+
+        _audio.ApplySettings(_settings);
+        _audio.StartGameplayTrack(_context.StereoPcm, _context.SampleRate, LeadInStartMs);
+    }
+
+    private void PauseGame()
+    {
+        _pauseTimeMs = _audio.Clock.CurrentTimeMs;
+        _audio.PauseGameplay();
+        _input.ExitGameplay();
+        _isPaused = true;
+        _pauseOverlay.Reset(_context.Metadata.Title, _context.Beatmap.Difficulty, ComputeProgress01(_pauseTimeMs));
+    }
+
+    private void BeginResumeFromPause()
+    {
+        _isPaused = false;
+        _input.EnterGameplay(_settings, Raylib.GetMousePosition());
+        double maxRewind = Math.Max(0.0, _pauseTimeMs - LeadInStartMs);
+        double rewindMs = Math.Min(1000.0, maxRewind);
+        _resumeBannerUntilMs = _pauseTimeMs;
+        _resumeTotalRewindMs = rewindMs;
+        _audio.ResumeGameplay(rewindMs);
+    }
+
+    private void TriggerFail(double currentTimeMs)
+    {
+        _isFailed = true;
+        _audio.PauseGameplay();
+        _input.ExitGameplay();
+        _failOverlay.Reset(
+            _context.Metadata.Title,
+            _context.Beatmap.Difficulty,
+            ComputeProgress01(currentTimeMs),
+            _session.MaxCombo,
+            _session.Accuracy);
+    }
+
+    private void ExitToMenu()
+    {
+        _audio.PauseGameplay();
+        _audio.UnloadTrack();
+        _input.ExitGameplay();
+        _context.OnExitToMenu?.Invoke();
+    }
+
+    private void CompleteAndTransitionToResults()
+    {
+        _completedTriggered = true;
+        _audio.PauseGameplay();
+        _audio.UnloadTrack();
+        _input.ExitGameplay();
+
+        PlayScoreRecord record = _session.BuildScoreRecord();
+        _context.OnCompleted?.Invoke(record);
+
+        var results = new ResultsScreen(
+            record,
+            _context.Metadata,
+            _context.Beatmap,
+            _session.HitErrorsMs,
+            _context.BlurredBackgroundTexture,
+            _themes,
+            _shaders,
+            _fonts,
+            _audio,
+            _settings,
+            onRetry: () => _screens.TransitionTo(new GameplayScreen(
+                _context, _audio, _settings, _themes, _shaders, _fonts, _sliders, _cursorTrail, _input, _screens)),
+            onBackToMenu: () => _context.OnExitToMenu?.Invoke());
+
+        _screens.TransitionTo(results);
+    }
+
+    private void ProcessHitEventsAndStates(double safeDtSec, UiTheme theme)
+    {
+        bool anySliderTracking = false;
+        _newlyCompletedCount = 0;
+
+        for (int i = 0; i < _sortedObjects.Length; i++)
+        {
+            ObjectRuntimeState state = _session.ObjectStates[i];
+            if (_sortedObjects[i] is Slider)
+            {
+                if (state.SliderTracking && !state.IsCompleted)
+                    anySliderTracking = true;
+
+                float targetFollow = state.SliderTracking ? FollowExpandTarget : 1.0f;
+                float blend = 1f - MathF.Exp((float)(-safeDtSec * 18.0));
+                _sliderFollowScales[i] += (targetFollow - _sliderFollowScales[i]) * blend;
+            }
+
+            if (!_wasCompleted[i] && state.IsCompleted)
+            {
+                _wasCompleted[i] = true;
+                if (_newlyCompletedCount < _newlyCompletedIndices.Length)
+                    _newlyCompletedIndices[_newlyCompletedCount++] = i;
+
+                HitObject obj = _sortedObjects[i];
+                if ((obj is HitCircle || obj is Spinner) && state.FinalJudgment != HitJudgment.Miss)
+                    _audio.Mixer.TriggerHitFlags(obj.HitSound);
+            }
+        }
+
+        if (anySliderTracking)
+        {
+            _sliderSlideCooldownSec -= safeDtSec;
+            if (_sliderSlideCooldownSec <= 0.0)
+            {
+                _audio.Mixer.TriggerHitsound(SoundEffectId.SliderSlide, 0.35f);
+                _sliderSlideCooldownSec = 0.145;
+            }
+        }
+        else
+        {
+            _sliderSlideCooldownSec = 0.0;
+        }
+
+        for (int i = 0; i < _hitEvents.Count; i++)
+        {
+            HitEvent ev = _hitEvents[i];
+
+            if (ev.IsShake)
+                continue;
+
+            if (ev.IsSliderTick)
+            {
+                _audio.Mixer.TriggerHitsound(SoundEffectId.SliderTick);
+                SpawnParticleBurst(ev.Position, theme.PrimaryAccent, 4);
+            }
+            else if (ev.IsSliderEdge)
+            {
+                _audio.Mixer.TriggerHitFlags(ev.Sound);
+                SpawnParticleBurst(ev.Position, theme.SecondaryAccent, 6);
+            }
+            else if (ev.IsSpinnerBonus)
+            {
+                _audio.Mixer.TriggerHitsound(SoundEffectId.SpinnerBonus);
+                SpawnParticleBurst(ev.Position, theme.PrimaryAccent, 10);
+                SpawnJudgmentPopup(ev.Position + new Vector2(0f, -44f), "+1000", theme.PrimaryAccent);
+            }
+            else if (ev.Judgment == HitJudgment.None && !ev.IsComboBreak)
+            {
+                // Slider head hit
+                _audio.Mixer.TriggerHitFlags(ev.Sound);
+                PushErrorTick(ev.HitErrorMs);
+                SpawnParticleBurst(ev.Position, theme.PrimaryAccent, 8);
+            }
+            else if (ev.Judgment == HitJudgment.None && ev.IsComboBreak)
+            {
+                // Slider break event (missed head/tick/repeat) — combo break sound handled below
+            }
+            else
+            {
+                if (ev.Judgment != HitJudgment.Miss && IsNewlyCompletedCircleAt(ev.Position))
+                    PushErrorTick(ev.HitErrorMs);
+
+                switch (ev.Judgment)
+                {
+                    case HitJudgment.Hit300:
+                        Color c300 = theme.IsLightMode ? theme.PrimaryAccent : new Color(0, 229, 255, 255);
+                        if (theme.Id == VisualThemeId.MonochromeDark) c300 = Color.White;
+                        SpawnParticleBurst(ev.Position, c300, 12);
+                        SpawnJudgmentPopup(ev.Position, "300", c300);
+                        break;
+
+                    case HitJudgment.Hit100:
+                        Color c100 = theme.IsLightMode ? theme.SecondaryAccent : new Color(52, 211, 153, 255);
+                        if (theme.Id == VisualThemeId.MonochromeDark) c100 = new Color(203, 213, 225, 255);
+                        SpawnParticleBurst(ev.Position, c100, 6);
+                        SpawnJudgmentPopup(ev.Position, "100", c100);
+                        break;
+
+                    case HitJudgment.Hit50:
+                        Color c50 = theme.IsLightMode ? new Color(100, 116, 139, 255) : new Color(250, 204, 21, 255);
+                        SpawnJudgmentPopup(ev.Position, "50", c50);
+                        break;
+
+                    case HitJudgment.Miss:
+                        Color cMiss = theme.IsLightMode ? new Color(185, 28, 28, 255) : new Color(244, 63, 94, 255);
+                        SpawnJudgmentPopup(ev.Position, "MISS", cMiss);
+                        break;
+                }
+            }
+
+            if (ev.IsComboBreak)
+                _audio.Mixer.TriggerHitsound(SoundEffectId.ComboBreak);
+
+            if (ev.IsComboBurst && _session.Combo > 0)
+            {
+                _comboBurstTimer = 1.6f;
+                if (_session.Combo != _comboBurstVal)
+                {
+                    _comboBurstVal = _session.Combo;
+                    _comboBurstText = $"{_comboBurstVal}x COMBO!";
+                }
+            }
+        }
+
+        if (_session.Combo > _lastObservedCombo)
+            _comboPopTimer = 0.22f;
+        _lastObservedCombo = _session.Combo;
+    }
+
+    private bool IsNewlyCompletedCircleAt(Vector2 eventPos)
+    {
+        for (int i = 0; i < _newlyCompletedCount; i++)
+        {
+            HitObject obj = _sortedObjects[_newlyCompletedIndices[i]];
+            if (obj is HitCircle circle && Vector2.DistanceSquared(circle.Position, eventPos) < 0.01f)
+                return true;
+        }
+        return false;
+    }
+
+    private void EnsureViewportAndThemeSynced(int screenW, int screenH)
+    {
+        if (screenW != _lastScreenW || screenH != _lastScreenH)
+        {
+            _lastScreenW = screenW;
+            _lastScreenH = screenH;
+            _playfield = PlayfieldTransform.Create(screenW, screenH);
+            _sliders.InvalidateAll();
+        }
+
+        if (_themes.Current.Id != _lastThemeId)
+        {
+            _lastThemeId = _themes.Current.Id;
+            _sliders.InvalidateAll();
+        }
+    }
+
+    private void UpdateAnimationsAndPools(double safeDtSec, double currentTimeMs)
+    {
+        float dt = (float)safeDtSec;
+
+        double hpBlend = 1.0 - Math.Exp(-safeDtSec * 14.0);
+        _smoothedHp += (_session.CurrentHp - _smoothedHp) * hpBlend;
+
+        double scoreBlend = 1.0 - Math.Exp(-safeDtSec * 18.0);
+        _displayedScore += (_session.Score - _displayedScore) * scoreBlend;
+        if (Math.Abs(_session.Score - _displayedScore) < 0.8)
+            _displayedScore = _session.Score;
+
+        if (_comboPopTimer > 0f)
+            _comboPopTimer = Math.Max(0f, _comboPopTimer - dt);
+
+        if (_comboBurstTimer > 0f)
+            _comboBurstTimer = Math.Max(0f, _comboBurstTimer - dt);
+
+        for (int i = 0; i < ParticlePoolSize; i++)
+        {
+            ref Particle p = ref _particles[i];
+            if (!p.Active)
+                continue;
+
+            p.LifeSec += dt;
+            if (p.LifeSec >= p.MaxLifeSec)
+            {
+                p.Active = false;
+                continue;
+            }
+
+            p.ScreenPos += p.Velocity * dt;
+            p.Velocity *= MathF.Exp(-dt * 4.5f);
+        }
+
+        for (int i = 0; i < PopupPoolSize; i++)
+        {
+            ref JudgmentPopup pop = ref _popups[i];
+            if (!pop.Active)
+                continue;
+
+            pop.AgeSec += dt;
+            if (pop.AgeSec >= pop.DurationSec)
+                pop.Active = false;
+        }
+
+        for (int i = 0; i < ErrorTickPoolSize; i++)
+        {
+            ref ErrorTick tick = ref _errorTicks[i];
+            if (!tick.Active)
+                continue;
+
+            tick.AgeSec += dt;
+            if (tick.AgeSec >= ErrorTickLifetimeSec)
+                tick.Active = false;
+        }
+
+        _ = currentTimeMs;
+    }
+
+    private void RenderHitCircle(HitCircle circle, ObjectRuntimeState state, double tMs, float fadeAlpha, UiTheme theme)
+    {
+        float shakeOsu = ComputeShakeOffsetOsu(state, tMs);
+        float hitScale = 1f;
+        if (state.IsCompleted)
+        {
+            float burstT = (float)Math.Clamp((tMs - state.CompletedTimeMs) / HitFadeOutMs, 0.0, 1.0);
+            hitScale = state.FinalJudgment == HitJudgment.Miss
+                ? 1f - 0.18f * burstT
+                : 1f + 0.34f * (1f - (1f - burstT) * (1f - burstT));
+        }
+
+        Vector2 screenPos = _playfield.PlayfieldToScreen(circle.Position + new Vector2(shakeOsu, 0f));
+        float screenRadius = _playfield.ScaleLength(_circleRadius) * hitScale;
+        Color comboColor = state.IsCompleted && state.FinalJudgment == HitJudgment.Miss
+            ? (theme.IsLightMode ? new Color(185, 28, 28, 255) : new Color(225, 29, 72, 255))
+            : theme.GetComboColor(circle.ComboColorIndex);
+
+        DrawSdfHitCircle(screenPos, screenRadius, comboColor, fadeAlpha, theme);
+
+        if (!state.IsCompleted || state.FinalJudgment != HitJudgment.Miss)
+        {
+            int fontSize = Math.Clamp((int)MathF.Round(screenRadius * 0.84f), 14, 72);
+            string numText = GetComboNumberString(circle.ComboNumber);
+            Color numColor = UiTheme.WithAlpha(Color.White, fadeAlpha);
+            Color shadowColor = UiTheme.WithAlpha(Color.Black, fadeAlpha * 0.55f);
+            _fonts.DrawTextCentered(numText, screenPos + new Vector2(0f, 1.5f), fontSize, shadowColor, bold: true);
+            _fonts.DrawTextCentered(numText, screenPos, fontSize, numColor, bold: true);
+        }
+
+        if (!state.IsCompleted && tMs <= circle.StartTimeMs + _w50)
+            DrawApproachCircle(screenPos, circle.StartTimeMs, tMs, comboColor, fadeAlpha, theme);
+    }
+
+    private void RenderSlider(int index, Slider slider, ObjectRuntimeState state, double tMs, float fadeAlpha, UiTheme theme)
+    {
+        SliderCurve? curve = state.Curve;
+        if (curve is null)
+            return;
+
+        Color comboColor = theme.GetComboColor(slider.ComboColorIndex);
+
+        // SliderRenderer builds an offscreen FBO on cache miss; called directly on backbuffer outside BeginShaderMode.
+        _sliders.DrawSlider(slider, curve, _playfield, _circleRadius, comboColor, theme, fadeAlpha);
+
+        double totalDuration = Math.Max(1.0, slider.EndTimeMs - slider.StartTimeMs);
+        int repeats = Math.Max(1, slider.Repeats);
+
+        // Slider ticks for current active pass
+        if (!state.IsCompleted && slider.TickTimesMs.Count > 0)
+        {
+            double spanProgress = Math.Clamp((tMs - slider.StartTimeMs) / totalDuration, 0.0, 0.9999);
+            int activeSpan = (int)Math.Floor(spanProgress * repeats);
+
+            for (int tIdx = state.NextTickIndex; tIdx < slider.TickTimesMs.Count; tIdx++)
+            {
+                double tickTime = slider.TickTimesMs[tIdx];
+                double tickSpanT = Math.Clamp((tickTime - slider.StartTimeMs) / totalDuration, 0.0, 0.9999);
+                int tickSpan = (int)Math.Floor(tickSpanT * repeats);
+                if (tickSpan != activeSpan)
+                    continue;
+
+                Vector2 tickScreen = _playfield.PlayfieldToScreen(curve.PositionAtSpanProgress(tickSpanT, repeats));
+                float dotR = MathF.Max(3.5f, _playfield.ScaleLength(4.8f));
+                Color ringCol = theme.IsLightMode
+                    ? UiTheme.WithAlpha(Color.White, fadeAlpha * 0.9f)
+                    : UiTheme.WithAlpha(Color.Black, fadeAlpha * 0.6f);
+                Raylib.DrawCircleV(tickScreen, dotR + 1.5f, ringCol);
+                Raylib.DrawCircleV(tickScreen, dotR, UiTheme.WithAlpha(Color.White, fadeAlpha * 0.92f));
+            }
+        }
+
+        // Repeat arrow at next turnaround endpoint
+        if (!state.IsCompleted && repeats > 1)
+        {
+            int nextRepeat = state.CompletedRepeats + 1;
+            if (nextRepeat < repeats)
+            {
+                bool atTailEnd = (nextRepeat & 1) == 1;
+                Vector2 anchorOsu = curve.PositionAtProgress(atTailEnd ? 1.0 : 0.0);
+                Vector2 dirTargetOsu = curve.PositionAtProgress(atTailEnd ? 0.92 : 0.08);
+                Vector2 anchorScreen = _playfield.PlayfieldToScreen(anchorOsu);
+                Vector2 dirScreen = _playfield.PlayfieldToScreen(dirTargetOsu) - anchorScreen;
+                DrawRepeatArrow(anchorScreen, dirScreen, fadeAlpha, theme);
+            }
+        }
+
+        // Slider head circle (before head hit/miss)
+        if (!state.IsCompleted && !state.IsHeadHit && !state.IsHeadMissed)
+        {
+            float shakeOsu = ComputeShakeOffsetOsu(state, tMs);
+            Vector2 headScreen = _playfield.PlayfieldToScreen(curve.PositionAtProgress(0.0) + new Vector2(shakeOsu, 0f));
+            float headRadius = _playfield.ScaleLength(_circleRadius);
+            DrawSdfHitCircle(headScreen, headRadius, comboColor, fadeAlpha, theme);
+
+            int fontSize = Math.Clamp((int)MathF.Round(headRadius * 0.84f), 14, 72);
+            string numText = GetComboNumberString(slider.ComboNumber);
+            Color numColor = UiTheme.WithAlpha(Color.White, fadeAlpha);
+            Color shadowColor = UiTheme.WithAlpha(Color.Black, fadeAlpha * 0.55f);
+            _fonts.DrawTextCentered(numText, headScreen + new Vector2(0f, 1.5f), fontSize, shadowColor, bold: true);
+            _fonts.DrawTextCentered(numText, headScreen, fontSize, numColor, bold: true);
+
+            if (tMs <= slider.StartTimeMs + _w50)
+                DrawApproachCircle(headScreen, slider.StartTimeMs, tMs, comboColor, fadeAlpha, theme);
+        }
+
+        // Slider Ball & Follow Circle while active
+        if (!state.IsCompleted && tMs >= slider.StartTimeMs)
+        {
+            Vector2 ballScreen = _playfield.PlayfieldToScreen(state.SliderBallPos);
+            float ballRadius = _playfield.ScaleLength(_circleRadius * 0.88f);
+            float followScale = _sliderFollowScales[index];
+
+            if (followScale > 1.02f || state.SliderTracking)
+            {
+                float followRadius = _playfield.ScaleLength(_circleRadius) * followScale;
+                Color followCol = state.SliderTracking ? theme.PrimaryAccent : comboColor;
+                DrawSdfRing(ballScreen, followRadius, 0.036f, followCol, fadeAlpha * (state.SliderTracking ? 0.92f : 0.45f), theme);
+            }
+
+            Color ballFill = theme.IsLightMode ? theme.PrimaryAccent : Color.White;
+            DrawSdfHitCircle(ballScreen, ballRadius, UiTheme.LerpColor(comboColor, ballFill, 0.35f), fadeAlpha, theme);
+        }
+    }
+
+    private void RenderSpinner(Spinner spinner, ObjectRuntimeState state, double tMs, UiTheme theme)
+    {
+        if (tMs < spinner.StartTimeMs - Math.Min(_preemptMs, 450.0))
+            return;
+
+        if (state.IsCompleted && (tMs < state.CompletedTimeMs || tMs - state.CompletedTimeMs > HitFadeOutMs))
+            return;
+
+        float fadeAlpha;
+        if (state.IsCompleted)
+        {
+            fadeAlpha = 1f - (float)Math.Clamp((tMs - state.CompletedTimeMs) / HitFadeOutMs, 0.0, 1.0);
+        }
+        else if (tMs < spinner.StartTimeMs)
+        {
+            double lead = Math.Min(_preemptMs, 450.0);
+            fadeAlpha = (float)Math.Clamp((tMs - (spinner.StartTimeMs - lead)) / Math.Max(1.0, lead), 0.0, 1.0);
+        }
+        else
+        {
+            fadeAlpha = 1f;
+        }
+
+        if (fadeAlpha <= 0.004f)
+            return;
+
+        Vector2 center = _playfield.PlayfieldToScreen(SpinnerCenter);
+        float maxRadius = _playfield.ScaleLength(154f);
+        float progress01 = (float)Math.Clamp(state.SpinnerProgress01, 0.0, 1.0);
+        double durationMs = Math.Max(1.0, spinner.EndTimeMs - spinner.StartTimeMs);
+        float timeRemaining01 = (float)Math.Clamp((spinner.EndTimeMs - tMs) / durationMs, 0.0, 1.0);
+
+        // Outer countdown ring
+        Raylib.DrawRing(
+            center,
+            maxRadius + 8f,
+            maxRadius + 12f,
+            -90f,
+            -90f + 360f * timeRemaining01,
+            64,
+            UiTheme.WithAlpha(theme.TextMuted, 0.45f * fadeAlpha));
+
+        // Base ring track
+        Raylib.DrawRing(
+            center,
+            maxRadius - 10f,
+            maxRadius,
+            0f,
+            360f,
+            64,
+            UiTheme.WithAlpha(theme.PanelBorder, 0.38f * fadeAlpha));
+
+        // Progress fill arc
+        Color progCol = progress01 >= 1f
+            ? theme.SecondaryAccent
+            : UiTheme.LerpColor(theme.PrimaryAccent, theme.SecondaryAccent, progress01);
+
+        if (progress01 > 0.005f)
+        {
+            Raylib.DrawRing(
+                center,
+                maxRadius - 11f,
+                maxRadius + 1f,
+                -90f,
+                -90f + 360f * progress01,
+                64,
+                UiTheme.WithAlpha(progCol, fadeAlpha));
+        }
+
+        // Rotating geometric spokes driven by SpinnerTotalAngleRad
+        float rotDeg = (float)(state.SpinnerTotalAngleRad * 180.0 / Math.PI);
+        float innerR = maxRadius * (0.34f + 0.48f * progress01);
+        Color spokeCol = UiTheme.WithAlpha(progCol, 0.65f * fadeAlpha);
+        for (int s = 0; s < 6; s++)
+        {
+            float rad = (rotDeg + s * 60f) * (MathF.PI / 180f);
+            Vector2 dir = new(MathF.Cos(rad), MathF.Sin(rad));
+            Raylib.DrawLineEx(center + dir * 24f, center + dir * innerR, 2.2f, spokeCol);
+        }
+
+        Raylib.DrawPolyLinesEx(center, 6, innerR, rotDeg, 2.0f, UiTheme.WithAlpha(theme.TextPrimary, 0.72f * fadeAlpha));
+
+        // Central hub
+        DrawSdfHitCircle(center, _playfield.ScaleLength(26f), progCol, fadeAlpha, theme);
+
+        // Live RPM & bonus readout
+        int rpm = Math.Max(0, (int)Math.Round(state.SpinnerRpm));
+        if (rpm != _cachedRpm)
+        {
+            _cachedRpm = rpm;
+            _cachedRpmStr = $"{rpm} RPM";
+        }
+
+        _fonts.DrawTextCentered(
+            _cachedRpmStr,
+            center + new Vector2(0f, maxRadius + 28f),
+            20,
+            UiTheme.WithAlpha(theme.TextPrimary, fadeAlpha),
+            bold: true);
+
+        if (state.SpinnerBonusSpins > 0)
+        {
+            if (state.SpinnerBonusSpins != _cachedBonusSpins)
+            {
+                _cachedBonusSpins = state.SpinnerBonusSpins;
+                _cachedBonusStr = _cachedBonusSpins == 1 ? "+1000" : $"+1000 x{_cachedBonusSpins}";
+            }
+
+            _fonts.DrawTextCentered(
+                _cachedBonusStr,
+                center + new Vector2(0f, -maxRadius - 24f),
+                22,
+                UiTheme.WithAlpha(theme.SecondaryAccent, fadeAlpha),
+                bold: true);
+        }
+        else
+        {
+            string prompt = progress01 >= 1f ? "COMPLETO!" : "GIRE!";
+            _fonts.DrawTextCentered(
+                prompt,
+                center + new Vector2(0f, -maxRadius - 24f),
+                18,
+                UiTheme.WithAlpha(progress01 >= 1f ? theme.SecondaryAccent : theme.TextPrimary, fadeAlpha),
+                bold: true);
+        }
+    }
+
+    private void DrawSdfHitCircle(Vector2 screenPos, float radius, Color fillColor, float alpha, UiTheme theme)
+    {
+        if (radius <= 0.5f || alpha <= 0.004f)
+            return;
+
+        Color borderColor = theme.IsLightMode ? new Color(248, 250, 252, 255) : Color.White;
+        if (Raylib.IsShaderValid(_shaders.SdfCircleShader))
+        {
+            _shaders.SetSdfCircleUniforms(theme.CircleGlowStrength, theme.IsGlossyAero, borderColor, ShaderLibrary.SdfCircleRadiusNorm);
+            float quad = radius * 2f * ShaderLibrary.SdfCircleQuadScale;
+            Raylib.BeginShaderMode(_shaders.SdfCircleShader);
+            Raylib.DrawTexturePro(
+                _shaders.WhiteTexture,
+                new Rectangle(0f, 0f, 1f, 1f),
+                new Rectangle(screenPos.X, screenPos.Y, quad, quad),
+                new Vector2(quad * 0.5f, quad * 0.5f),
+                0f,
+                UiTheme.WithAlpha(fillColor, alpha));
+            Raylib.EndShaderMode();
+        }
+        else
+        {
+            Raylib.DrawCircleV(screenPos, radius, UiTheme.WithAlpha(fillColor, alpha));
+            Raylib.DrawRing(screenPos, radius * 0.87f, radius, 0f, 360f, 32, UiTheme.WithAlpha(borderColor, alpha));
+        }
+    }
+
+    private void DrawApproachCircle(Vector2 screenPos, double startTimeMs, double tMs, Color color, float fadeAlpha, UiTheme theme)
+    {
+        double progress = Math.Clamp((startTimeMs - tMs) / Math.Max(1.0, _preemptMs), 0.0, 1.0);
+        float approachScale = 1f + 2.5f * (float)progress;
+        float ringRadius = _playfield.ScaleLength(_circleRadius) * approachScale;
+        float approachAlpha = Math.Clamp(fadeAlpha * 0.90f, 0f, 0.90f);
+        DrawSdfRing(screenPos, ringRadius, 0.036f, color, approachAlpha, theme);
+    }
+
+    private void DrawSdfRing(Vector2 screenPos, float radius, float thickness, Color color, float alpha, UiTheme theme)
+    {
+        if (radius <= 0.5f || alpha <= 0.004f)
+            return;
+
+        if (Raylib.IsShaderValid(_shaders.SdfRingShader))
+        {
+            _shaders.SetSdfRingUniforms(thickness, theme.CircleGlowStrength * 0.72f, ShaderLibrary.SdfRingRadiusNorm);
+            float quad = radius * 2f * ShaderLibrary.SdfRingQuadScale;
+            Raylib.BeginShaderMode(_shaders.SdfRingShader);
+            Raylib.DrawTexturePro(
+                _shaders.WhiteTexture,
+                new Rectangle(0f, 0f, 1f, 1f),
+                new Rectangle(screenPos.X, screenPos.Y, quad, quad),
+                new Vector2(quad * 0.5f, quad * 0.5f),
+                0f,
+                UiTheme.WithAlpha(color, alpha));
+            Raylib.EndShaderMode();
+        }
+        else
+        {
+            Raylib.DrawRing(screenPos, radius - 2.5f, radius, 0f, 360f, 40, UiTheme.WithAlpha(color, alpha));
+        }
+    }
+
+    private void DrawRepeatArrow(Vector2 anchorScreen, Vector2 dirScreen, float fadeAlpha, UiTheme theme)
+    {
+        float len = dirScreen.Length();
+        Vector2 forward = len > 1e-3f ? dirScreen / len : new Vector2(1f, 0f);
+        Vector2 perp = new(-forward.Y, forward.X);
+
+        float pulse = 1f + 0.14f * MathF.Sin((float)_bgTimeSec * 13.4f);
+        float size = _playfield.ScaleLength(12f) * pulse;
+
+        Vector2 tip = anchorScreen + forward * (size * 0.65f);
+        Vector2 wingA = anchorScreen - forward * (size * 0.45f) + perp * (size * 0.72f);
+        Vector2 wingB = anchorScreen - forward * (size * 0.45f) - perp * (size * 0.72f);
+
+        Color arrowCol = theme.IsLightMode
+            ? UiTheme.WithAlpha(Color.White, fadeAlpha * 0.95f)
+            : UiTheme.WithAlpha(Color.White, fadeAlpha * 0.95f);
+
+        Raylib.DrawLineEx(wingA, tip, 3.2f, arrowCol);
+        Raylib.DrawLineEx(wingB, tip, 3.2f, arrowCol);
+    }
+
+    private void RenderParticles(UiTheme theme)
+    {
+        bool additive = !theme.IsLightMode;
+        if (additive)
+            Raylib.BeginBlendMode(BlendMode.Additive);
+
+        for (int i = 0; i < ParticlePoolSize; i++)
+        {
+            ref readonly Particle p = ref _particles[i];
+            if (!p.Active)
+                continue;
+
+            float life01 = 1f - Math.Clamp(p.LifeSec / p.MaxLifeSec, 0f, 1f);
+            float eased = life01 * life01;
+            Raylib.DrawCircleV(p.ScreenPos, p.Size * (0.45f + 0.55f * life01), UiTheme.WithAlpha(p.Color, eased * 0.85f));
+        }
+
+        if (additive)
+            Raylib.EndBlendMode();
+    }
+
+    private void RenderJudgmentPopups(UiTheme theme)
+    {
+        for (int i = 0; i < PopupPoolSize; i++)
+        {
+            ref readonly JudgmentPopup pop = ref _popups[i];
+            if (!pop.Active)
+                continue;
+
+            float t = Math.Clamp(pop.AgeSec / pop.DurationSec, 0f, 1f);
+            float alpha = t < 0.65f ? 1f : 1f - (t - 0.65f) / 0.35f;
+            float scale = 1.24f - 0.24f * (1f - MathF.Pow(1f - Math.Min(1f, t * 3.5f), 2f));
+            int fontSize = Math.Clamp((int)MathF.Round(22f * scale), 14, 34);
+            Vector2 pos = pop.ScreenPos + new Vector2(0f, -14f * t);
+
+            if (!theme.IsLightMode)
+                _fonts.DrawTextCentered(pop.Label, pos + new Vector2(0f, 1.5f), fontSize, new Color((byte)0, (byte)0, (byte)0, (byte)(140 * alpha)), bold: true);
+
+            _fonts.DrawTextCentered(pop.Label, pos, fontSize, UiTheme.WithAlpha(pop.Color, alpha), bold: true);
+        }
+    }
+
+    private void RenderHud(double tMs, UiTheme theme, int screenW, int screenH)
+    {
+        // 1. Top-Left: Smooth HP Bar
+        float hpX = 20f;
+        float hpY = 18f;
+        float hpBarW = Math.Clamp(screenW * 0.24f, 210f, 320f);
+        float hpBarH = 18f;
+        float hpRatio = (float)Math.Clamp(_smoothedHp / 100.0, 0.0, 1.0);
+        bool lowHp = _smoothedHp < 25.0;
+        float warnPulse = lowHp ? (0.55f + 0.45f * MathF.Sin((float)_bgTimeSec * 12f)) : 0f;
+
+        Color hpTrackCol = theme.PanelFill;
+        Color hpFillCol = lowHp
+            ? UiTheme.LerpColor(new Color(244, 63, 94, 255), new Color(251, 113, 133, 255), warnPulse)
+            : UiTheme.LerpColor(theme.SecondaryAccent, theme.PrimaryAccent, hpRatio);
+
+        Raylib.DrawRectangleRounded(new Rectangle(hpX, hpY, hpBarW, hpBarH), 0.5f, 8, hpTrackCol);
+        if (hpRatio > 0.01f)
+        {
+            float fillW = Math.Max(hpBarH, hpBarW * hpRatio);
+            Raylib.DrawRectangleRounded(new Rectangle(hpX, hpY, fillW, hpBarH), 0.5f, 8, hpFillCol);
+            if (theme.IsGlossyAero)
+            {
+                Raylib.DrawRectangleRounded(
+                    new Rectangle(hpX + 2f, hpY + 2f, Math.Max(4f, fillW - 4f), hpBarH * 0.42f),
+                    0.5f,
+                    6,
+                    new Color(255, 255, 255, 55));
+            }
+        }
+        Raylib.DrawRectangleRoundedLinesEx(
+            new Rectangle(hpX, hpY, hpBarW, hpBarH),
+            0.5f,
+            8,
+            1.2f,
+            lowHp ? UiTheme.WithAlpha(new Color(244, 63, 94, 255), 0.9f) : theme.PanelBorder);
+
+        // 2. Top-Right: Score, Accuracy & Circular Song Progress Ring
+        float rightMargin = 20f;
+        long scoreRounded = (long)Math.Round(_displayedScore);
+        if (scoreRounded != _cachedScore)
+        {
+            _cachedScore = scoreRounded;
+            _cachedScoreStr = ScreenUiHelper.FormatScore8(scoreRounded);
+        }
+
+        int accBasis = (int)Math.Round(_session.Accuracy * 100.0);
+        if (accBasis != _cachedAccBasis)
+        {
+            _cachedAccBasis = accBasis;
+            _cachedAccStr = $"{_session.Accuracy:F2}%";
+        }
+
+        _fonts.DrawTextRight(_cachedScoreStr, new Vector2(screenW - rightMargin, 14f), 32, theme.TextPrimary, bold: true);
+
+        float ringRadius = 15f;
+        Vector2 ringCenter = new(screenW - rightMargin - ringRadius, 66f);
+        float songProgress = (float)ComputeProgress01(tMs);
+
+        Raylib.DrawRing(ringCenter, ringRadius - 3.5f, ringRadius, 0f, 360f, 28, UiTheme.WithAlpha(theme.PanelBorder, 0.5f));
+        if (songProgress > 0.005f)
+        {
+            Raylib.DrawRing(ringCenter, ringRadius - 3.8f, ringRadius + 0.3f, -90f, -90f + 360f * songProgress, 32, theme.PrimaryAccent);
+        }
+
+        _fonts.DrawTextRight(_cachedAccStr, new Vector2(ringCenter.X - ringRadius - 12f, 52f), 20, theme.PrimaryAccent, bold: true);
+
+        int curSec = Math.Max(0, (int)Math.Floor(Math.Max(0.0, tMs) / 1000.0));
+        int totSec = Math.Max(1, (int)Math.Ceiling(_mapEndMs / 1000.0));
+        if (curSec != _cachedCurSec || totSec != _cachedTotalSec)
+        {
+            _cachedCurSec = curSec;
+            _cachedTotalSec = totSec;
+            _cachedTimeStr = $"{curSec / 60:D2}:{curSec % 60:D2} / {totSec / 60:D2}:{totSec % 60:D2}";
+        }
+        _fonts.DrawTextRight(_cachedTimeStr, new Vector2(screenW - rightMargin, 88f), 13, theme.TextMuted);
+
+        // 3. Bottom-Left: Combo Counter + Combo Burst Toast
+        if (_session.Combo != _cachedCombo)
+        {
+            _cachedCombo = _session.Combo;
+            _cachedComboStr = $"{_cachedCombo}x";
+        }
+
+        float popScale = 1f + (_comboPopTimer > 0f ? 0.24f * (_comboPopTimer / 0.22f) : 0f);
+        int comboFontSize = Math.Clamp((int)MathF.Round(42f * popScale), 36, 56);
+        _fonts.DrawText(_cachedComboStr, new Vector2(22f, screenH - 64f), comboFontSize, theme.TextPrimary, bold: true);
+
+        if (_comboBurstTimer > 0f)
+        {
+            float burstAlpha = Math.Clamp(_comboBurstTimer / 0.45f, 0f, 1f);
+            float slideX = 22f + (1f - Math.Min(1f, (1.6f - _comboBurstTimer) * 5f)) * -24f;
+            Raylib.DrawCircleGradient(
+                new Vector2(0f, screenH * 0.5f),
+                screenH * 0.42f,
+                UiTheme.WithAlpha(theme.PrimaryAccent, 0.16f * burstAlpha),
+                UiTheme.WithAlpha(theme.PrimaryAccent, 0f));
+
+            Rectangle toastRect = new(slideX, screenH - 108f, 168f, 32f);
+            ScreenUiHelper.DrawGlassPanel(toastRect, 0.45f, theme, burstAlpha, theme.PrimaryAccent);
+            _fonts.DrawTextCentered(
+                _comboBurstText,
+                new Vector2(toastRect.X + toastRect.Width * 0.5f, toastRect.Y + toastRect.Height * 0.5f),
+                15,
+                UiTheme.WithAlpha(theme.PrimaryAccent, burstAlpha),
+                bold: true);
+        }
+
+        // 4. Right Edge: 4-Key Overlay (Key1, Key2, M1, M2)
+        RenderKeyOverlay(theme, screenW, screenH);
+
+        // 5. Bottom-Center: Hit Error Bar
+        RenderHitErrorBar(theme, screenW, screenH);
+    }
+
+    private void RenderKeyOverlay(UiTheme theme, int screenW, int screenH)
+    {
+        if (_settings.Key1 != _lastKey1Code)
+        {
+            _lastKey1Code = _settings.Key1;
+            _cachedKey1Label = InputManager.GetKeyDisplayName(_lastKey1Code);
+        }
+
+        if (_settings.Key2 != _lastKey2Code)
+        {
+            _lastKey2Code = _settings.Key2;
+            _cachedKey2Label = InputManager.GetKeyDisplayName(_lastKey2Code);
+        }
+
+        float tileW = 54f;
+        float tileH = 38f;
+        float gap = 6f;
+        float totalH = tileH * 4f + gap * 3f;
+        float x = screenW - tileW - 14f;
+        float startY = (screenH - totalH) * 0.5f + 24f;
+
+        for (int i = 0; i < 4; i++)
+        {
+            InputChannelId ch = (InputChannelId)i;
+            InputChannelSnapshot snap = _input.GetChannel(ch);
+
+            if (snap.TotalPresses != _cachedKeyCounts[i])
+            {
+                _cachedKeyCounts[i] = snap.TotalPresses;
+                _cachedKeyCountStrs[i] = snap.TotalPresses.ToString();
+            }
+
+            string label = i switch
+            {
+                0 => _cachedKey1Label,
+                1 => _cachedKey2Label,
+                2 => "M1",
+                _ => "M2"
+            };
+
+            bool mouseLocked = i >= 2 && _settings.DisableMouseButtonsInGameplay;
+            float tileAlpha = mouseLocked ? 0.35f : 1f;
+            Rectangle rect = new(x, startY + i * (tileH + gap), tileW, tileH);
+
+            Color fill = snap.IsDown
+                ? UiTheme.LerpColor(theme.PanelFill, theme.PrimaryAccent, theme.IsLightMode ? 0.25f : 0.45f)
+                : theme.PanelFill;
+            Color border = snap.IsDown ? theme.PrimaryAccent : theme.PanelBorder;
+
+            Raylib.DrawRectangleRounded(rect, 0.24f, 8, UiTheme.WithAlpha(fill, tileAlpha));
+            Raylib.DrawRectangleRoundedLinesEx(rect, 0.24f, 8, snap.IsDown ? 1.8f : 1.1f, UiTheme.WithAlpha(border, tileAlpha));
+
+            _fonts.DrawTextCentered(label, new Vector2(rect.X + rect.Width * 0.5f, rect.Y + 12f), 13, UiTheme.WithAlpha(theme.TextPrimary, tileAlpha), bold: true);
+            _fonts.DrawTextCentered(_cachedKeyCountStrs[i], new Vector2(rect.X + rect.Width * 0.5f, rect.Y + 28f), 11, UiTheme.WithAlpha(theme.TextMuted, tileAlpha));
+        }
+    }
+
+    private void RenderHitErrorBar(UiTheme theme, int screenW, int screenH)
+    {
+        float barW = Math.Clamp(screenW * 0.22f, 220f, 300f);
+        float barH = 8f;
+        float barX = (screenW - barW) * 0.5f;
+        float barY = screenH - 28f;
+        float centerX = barX + barW * 0.5f;
+
+        double safeW50 = Math.Max(1.0, _w50);
+        float w100Px = barW * (float)Math.Clamp(_w100 / safeW50, 0.0, 1.0);
+        float w300Px = barW * (float)Math.Clamp(_w300 / safeW50, 0.0, 1.0);
+
+        Color col50 = theme.IsLightMode ? new Color(217, 119, 6, 95) : new Color(234, 179, 8, 120);
+        Color col100 = theme.IsLightMode ? new Color(16, 185, 129, 115) : new Color(52, 211, 153, 140);
+        Color col300 = theme.IsLightMode ? UiTheme.WithAlpha(theme.PrimaryAccent, 0.55f) : UiTheme.WithAlpha(theme.PrimaryAccent, 0.72f);
+
+        Raylib.DrawRectangleRounded(new Rectangle(barX, barY, barW, barH), 0.5f, 6, col50);
+        Raylib.DrawRectangle((int)(centerX - w100Px * 0.5f), (int)barY, (int)w100Px, (int)barH, col100);
+        Raylib.DrawRectangle((int)(centerX - w300Px * 0.5f), (int)barY, (int)w300Px, (int)barH, col300);
+
+        // Center 0ms tick
+        Raylib.DrawLineEx(new Vector2(centerX, barY - 4f), new Vector2(centerX, barY + barH + 4f), 2f, theme.TextPrimary);
+
+        // Recent hit error ticks
+        for (int i = 0; i < ErrorTickPoolSize; i++)
+        {
+            ref readonly ErrorTick tick = ref _errorTicks[i];
+            if (!tick.Active)
+                continue;
+
+            float life01 = 1f - Math.Clamp(tick.AgeSec / ErrorTickLifetimeSec, 0f, 1f);
+            float norm = (float)Math.Clamp(tick.ErrorMs / safeW50, -1.0, 1.0);
+            float tx = centerX + norm * (barW * 0.5f);
+            Raylib.DrawLineEx(
+                new Vector2(tx, barY - 4f),
+                new Vector2(tx, barY + barH + 4f),
+                2f,
+                UiTheme.WithAlpha(theme.TextPrimary, life01 * 0.85f));
+        }
+
+        // Moving average caret
+        float avgNorm = (float)Math.Clamp(_smoothedErrorMeanMs / safeW50, -1.0, 1.0);
+        float avgX = centerX + avgNorm * (barW * 0.5f);
+        Raylib.DrawTriangle(
+            new Vector2(avgX, barY - 2f),
+            new Vector2(avgX - 4.5f, barY - 9f),
+            new Vector2(avgX + 4.5f, barY - 9f),
+            theme.SecondaryAccent);
+    }
+
+    private void RenderResumeCountdown(double tMs, UiTheme theme, int screenW, int screenH)
+    {
+        double remMs = Math.Max(0.0, _resumeBannerUntilMs - tMs);
+        float frac = (float)Math.Clamp(remMs / Math.Max(1.0, _resumeTotalRewindMs), 0.0, 1.0);
+        int digit = Math.Clamp((int)Math.Ceiling(frac * 3f), 1, 3);
+        string text = digit == 1 ? "1" : digit == 2 ? "2" : "3";
+
+        Vector2 center = new(screenW * 0.5f, 84f);
+        float r = 28f;
+        Raylib.DrawCircleV(center, r + 4f, UiTheme.WithAlpha(theme.PanelFill, 0.85f));
+        Raylib.DrawRing(center, r - 3.5f, r, -90f, -90f + 360f * frac, 36, theme.PrimaryAccent);
+        _fonts.DrawTextCentered(text, center, 24, theme.TextPrimary, bold: true);
+    }
+
+    private float ComputeObjectAlpha(double startTimeMs, ObjectRuntimeState state, double tMs)
+    {
+        if (state.IsCompleted)
+            return 1f - (float)Math.Clamp((tMs - state.CompletedTimeMs) / HitFadeOutMs, 0.0, 1.0);
+
+        return (float)Math.Clamp((tMs - (startTimeMs - _preemptMs)) / Math.Max(1.0, _fadeInMs), 0.0, 1.0);
+    }
+
+    private static float ComputeShakeOffsetOsu(ObjectRuntimeState state, double tMs)
+    {
+        if (tMs < state.LastShakeTimeMs || tMs - state.LastShakeTimeMs >= ShakeDurationMs)
+            return 0f;
+
+        float shakeT = (float)((tMs - state.LastShakeTimeMs) / ShakeDurationMs);
+        return MathF.Sin(shakeT * MathF.PI * 5f) * (1f - shakeT) * 7f;
+    }
+
+    private double ComputeProgress01(double tMs) =>
+        Math.Clamp(tMs / Math.Max(1.0, _mapEndMs), 0.0, 1.0);
+
+    private bool IsPauseKeyPressed()
+    {
+        if (_settings.PauseKey > 0 && Raylib.IsKeyPressed((KeyboardKey)_settings.PauseKey))
+            return true;
+        return _settings.PauseKey != (int)KeyboardKey.Escape && Raylib.IsKeyPressed(KeyboardKey.Escape);
+    }
+
+    private void SpawnParticleBurst(Vector2 osuPos, Color color, int count)
+    {
+        Vector2 originScreen = _playfield.PlayfieldToScreen(osuPos);
+        for (int i = 0; i < count; i++)
+        {
+            float angle = (MathF.Tau * i / count) + (_particleCursor * 0.37f);
+            float speed = _playfield.ScaleLength(65f + (i % 3) * 35f);
+            _particles[_particleCursor] = new Particle
+            {
+                ScreenPos = originScreen,
+                Velocity = new Vector2(MathF.Cos(angle) * speed, MathF.Sin(angle) * speed),
+                Color = color,
+                LifeSec = 0f,
+                MaxLifeSec = 0.28f + (i % 3) * 0.06f,
+                Size = 3.2f + (i % 2) * 1.4f,
+                Active = true
+            };
+            _particleCursor = (_particleCursor + 1) % ParticlePoolSize;
+        }
+    }
+
+    private void SpawnJudgmentPopup(Vector2 osuPos, string label, Color color)
+    {
+        _popups[_popupCursor] = new JudgmentPopup
+        {
+            ScreenPos = _playfield.PlayfieldToScreen(osuPos),
+            Label = label,
+            Color = color,
+            AgeSec = 0f,
+            DurationSec = 0.48f,
+            Active = true
+        };
+        _popupCursor = (_popupCursor + 1) % PopupPoolSize;
+    }
+
+    private void PushErrorTick(double errorMs)
+    {
+        if (!double.IsFinite(errorMs))
+            return;
+
+        _errorTicks[_errorTickCursor] = new ErrorTick
+        {
+            ErrorMs = errorMs,
+            AgeSec = 0f,
+            Active = true
+        };
+        _errorTickCursor = (_errorTickCursor + 1) % ErrorTickPoolSize;
+        _smoothedErrorMeanMs = _smoothedErrorMeanMs * 0.80f + (float)errorMs * 0.20f;
+    }
+
+    private static HitObject[] SortObjectsStable(IReadOnlyList<HitObject> objects)
+    {
+        if (objects.Count == 0)
+            return Array.Empty<HitObject>();
+
+        var indexed = new (HitObject Obj, int Index)[objects.Count];
+        for (int i = 0; i < objects.Count; i++)
+            indexed[i] = (objects[i], i);
+
+        Array.Sort(indexed, static (a, b) =>
+        {
+            int cmp = a.Obj.StartTimeMs.CompareTo(b.Obj.StartTimeMs);
+            return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+        });
+
+        var sorted = new HitObject[objects.Count];
+        for (int i = 0; i < indexed.Length; i++)
+            sorted[i] = indexed[i].Obj;
+        return sorted;
+    }
+
+    private static string[] BuildComboNumberCache(int maxCached)
+    {
+        var arr = new string[maxCached + 1];
+        for (int i = 0; i <= maxCached; i++)
+            arr[i] = i.ToString();
+        return arr;
+    }
+
+    private static string GetComboNumberString(int number) =>
+        (uint)number < (uint)PreCachedComboNumbers.Length ? PreCachedComboNumbers[number] : number.ToString();
+
+    private struct Particle
+    {
+        public Vector2 ScreenPos;
+        public Vector2 Velocity;
+        public Color Color;
+        public float LifeSec;
+        public float MaxLifeSec;
+        public float Size;
+        public bool Active;
+    }
+
+    private struct JudgmentPopup
+    {
+        public Vector2 ScreenPos;
+        public string Label;
+        public Color Color;
+        public float AgeSec;
+        public float DurationSec;
+        public bool Active;
+    }
+
+    private struct ErrorTick
+    {
+        public double ErrorMs;
+        public float AgeSec;
+        public bool Active;
+    }
+}
