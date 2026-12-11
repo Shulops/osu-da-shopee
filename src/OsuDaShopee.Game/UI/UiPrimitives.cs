@@ -127,7 +127,8 @@ public static class UiPrimitives
         int fontSize = 17,
         bool isDanger = false,
         bool enabled = true,
-        float alpha = 1f)
+        float alpha = 1f,
+        bool interactable = true)
     {
         ArgumentNullException.ThrowIfNull(font);
         ArgumentNullException.ThrowIfNull(theme);
@@ -137,7 +138,7 @@ public static class UiPrimitives
             return false;
 
         Vector2 mouse = Raylib.GetMousePosition();
-        bool hovered = enabled && Raylib.CheckCollisionPointRec(mouse, rect);
+        bool hovered = enabled && interactable && Raylib.CheckCollisionPointRec(mouse, rect);
         bool pressed = hovered && Raylib.IsMouseButtonDown(MouseButton.Left);
         bool clicked = hovered && Raylib.IsMouseButtonPressed(MouseButton.Left);
 
@@ -260,14 +261,15 @@ public static class UiPrimitives
         UiTheme theme,
         AudioEngine? audio = null,
         int fontSize = 16,
-        float alpha = 1f)
+        float alpha = 1f,
+        bool interactable = true)
     {
         ArgumentNullException.ThrowIfNull(font);
         ArgumentNullException.ThrowIfNull(theme);
 
         float safeAlpha = Math.Clamp(alpha, 0f, 1f);
         Vector2 mouse = Raylib.GetMousePosition();
-        bool hovered = Raylib.CheckCollisionPointRec(mouse, rect);
+        bool hovered = interactable && Raylib.CheckCollisionPointRec(mouse, rect);
         bool clicked = hovered && Raylib.IsMouseButtonPressed(MouseButton.Left);
 
         bool nextValue = value;
@@ -350,7 +352,8 @@ public static class UiPrimitives
         UiTheme theme,
         ref int activeDragId,
         int controlId,
-        float alpha = 1f)
+        float alpha = 1f,
+        bool interactable = true)
     {
         ArgumentNullException.ThrowIfNull(font);
         ArgumentNullException.ThrowIfNull(theme);
@@ -369,7 +372,7 @@ public static class UiPrimitives
 
         Rectangle hitRect = new(trackX - 10f, trackY - 12f, trackW + 20f, 28f);
         Vector2 mouse = Raylib.GetMousePosition();
-        bool hovered = Raylib.CheckCollisionPointRec(mouse, hitRect);
+        bool hovered = interactable && Raylib.CheckCollisionPointRec(mouse, hitRect);
 
         if (hovered && Raylib.IsMouseButtonPressed(MouseButton.Left))
             activeDragId = controlId;

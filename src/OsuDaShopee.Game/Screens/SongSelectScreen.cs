@@ -46,6 +46,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     private readonly Queue<string> _audioCacheOrder = new();
     private readonly Dictionary<string, Texture2D> _thumbnailCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<string> _thumbnailCacheOrder = new();
+    private readonly HashSet<string> _failedCoverSongIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly float[] _spectrumBars = new float[32];
 
     private readonly object _jobLock = new();
@@ -60,11 +61,13 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     private RenderTexture2D _blurTargetB;
     private bool _blurTargetsCreated;
     private bool _hasBlurredBg;
+    private bool _blurDirty;
     private string? _blurredSongId;
 
     private string _selectedSongId = string.Empty;
     private DifficultyPreset _selectedDifficulty = DifficultyPreset.Normal;
     private bool _pendingLaunchOnDecode;
+    private bool _pendingOpenFileDialog;
     private bool _previewStartedForCurrent;
 
     private string _searchQuery = string.Empty;
@@ -134,6 +137,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     {
         Raylib.EnableCursor();
         _pendingLaunchOnDecode = false;
+        _pendingOpenFileDialog = false;
         _searchFocused = false;
         ReloadLibrary(selectDefaultIfNeeded: false);
 
@@ -149,6 +153,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         CancelPendingPreviewDecode();
         _audio.StopPreview();
         _pendingLaunchOnDecode = false;
+        _pendingOpenFileDialog = false;
         _searchFocused = false;
     }
 
@@ -168,11 +173,24 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         MaintainPreviewLoop();
         HandleDragAndDrop();
 
+        if (_blurDirty && GetSelectedSong() is { } blurSong)
+        {
+            _blurDirty = false;
+            EnsureBlurredBackground(blurSong);
+        }
+
         float smooth = 1f - MathF.Exp((float)(-safeDt * 16.0));
         _scrollOffset += (_targetScrollOffset - _scrollOffset) * smooth;
 
         if (IsBackgroundJobRunning())
             return;
+
+        if (_pendingOpenFileDialog)
+        {
+            _pendingOpenFileDialog = false;
+            OpenImportFileDialog();
+            return;
+        }
 
         HandleKeyboardShortcuts();
     }
@@ -182,6 +200,12 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         UiTheme theme = _themes.Current;
         int screenW = Math.Max(1, Raylib.GetScreenWidth());
         int screenH = Math.Max(1, Raylib.GetScreenHeight());
+
+        if (_blurDirty && GetSelectedSong() is { } blurSong)
+        {
+            _blurDirty = false;
+            EnsureBlurredBackground(blurSong);
+        }
 
         _audio.Mixer.CopySpectrumBars(_spectrumBars);
         float energy = ComputeEnergy(_spectrumBars);
@@ -298,6 +322,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     private void ReloadLibrary(bool selectDefaultIfNeeded)
     {
         _allSongs.Clear();
+        _failedCoverSongIds.Clear();
         List<LibrarySongEntry> saved = _store.LoadAllSongs();
         _allSongs.AddRange(saved);
 
@@ -355,7 +380,16 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 _selectedDifficulty = entry.Beatmaps.Keys.First();
         }
 
-        EnsureBlurredBackground(entry);
+        if (!string.Equals(_blurredSongId, entry.Metadata.SongId, StringComparison.OrdinalIgnoreCase))
+        {
+            _hasBlurredBg = false;
+            _blurDirty = true;
+        }
+        else
+        {
+            _blurDirty = false;
+        }
+
         if (changed || restartPreview)
             StartPreviewForSong(entry);
     }
@@ -788,6 +822,8 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                     decoded.CoverArtBytes,
                     generated.Beatmaps);
 
+                _failedCoverSongIds.Remove(saved.Metadata.SongId);
+
                 CacheAudio(
                     saved.Metadata.SongId,
                     new CachedSongAudio(
@@ -841,6 +877,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
         _store.DeleteSong(entry);
         _audioCache.Remove(entry.Metadata.SongId);
+        _failedCoverSongIds.Remove(entry.Metadata.SongId);
 
         if (_thumbnailCache.Remove(entry.Metadata.SongId, out Texture2D tex) && tex.Id != 0 && Raylib.IsTextureValid(tex))
             Raylib.UnloadTexture(tex);
@@ -1081,7 +1118,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 bold: true);
         }
 
-        // Import MP3 button
+        // Import MP3 button (defer Win32 file dialog to Update outside BeginDrawing/EndDrawing)
         if (UiPrimitives.DrawButton(
                 layout.ImportButton,
                 "+ Importar MP3",
@@ -1094,7 +1131,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 fontSize: 15,
                 enabled: !blocked) && !blocked)
         {
-            OpenImportFileDialog();
+            _pendingOpenFileDialog = true;
         }
 
         // Settings button with vector gear icon
@@ -1160,6 +1197,8 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         _targetScrollOffset = Math.Clamp(_targetScrollOffset, 0f, maxScroll);
         _scrollOffset = Math.Clamp(_scrollOffset, 0f, maxScroll);
 
+        bool inListViewport = !blocked && Raylib.CheckCollisionPointRec(mouse, listRect);
+
         Raylib.BeginScissorMode(
             (int)MathF.Floor(listRect.X),
             (int)MathF.Floor(listRect.Y),
@@ -1167,6 +1206,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             Math.Max(1, (int)MathF.Ceiling(listRect.Height)));
 
         LibrarySongEntry? pendingDelete = null;
+        LibrarySongEntry? pendingSelect = null;
         if (_filteredSongs.Count == 0)
         {
             _fonts.DrawTextCentered(
@@ -1194,19 +1234,27 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 LibrarySongEntry entry = _filteredSongs[i];
                 Rectangle cardRect = new(listRect.X, cardY, cardW, cardH);
                 bool isSelected = string.Equals(entry.Metadata.SongId, _selectedSongId, StringComparison.OrdinalIgnoreCase);
-                bool cardHovered = !blocked &&
-                                   Raylib.CheckCollisionPointRec(mouse, listRect) &&
-                                   Raylib.CheckCollisionPointRec(mouse, cardRect);
+                bool cardHovered = inListViewport && Raylib.CheckCollisionPointRec(mouse, cardRect);
 
-                if (RenderSongCard(cardRect, entry, isSelected, cardHovered, theme, blocked, mouse))
+                CardClickAction action = RenderSongCard(cardRect, entry, isSelected, cardHovered, inListViewport, theme, blocked, mouse);
+                if (action == CardClickAction.Delete)
                     pendingDelete = entry;
+                else if (action == CardClickAction.Select)
+                    pendingSelect = entry;
             }
         }
 
         Raylib.EndScissorMode();
 
         if (pendingDelete is not null)
+        {
             DeleteSongEntry(pendingDelete);
+        }
+        else if (pendingSelect is not null)
+        {
+            _searchFocused = false;
+            SelectSong(pendingSelect);
+        }
 
         if (maxScroll > 2f)
         {
@@ -1219,11 +1267,12 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         }
     }
 
-    private bool RenderSongCard(
+    private CardClickAction RenderSongCard(
         Rectangle rect,
         LibrarySongEntry entry,
         bool isSelected,
         bool isHovered,
+        bool inListViewport,
         UiTheme theme,
         bool blocked,
         Vector2 mouse)
@@ -1305,7 +1354,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
         if (showDelete)
         {
-            bool delHovered = !blocked && Raylib.CheckCollisionPointRec(mouse, deleteRect);
+            bool delHovered = !blocked && inListViewport && Raylib.CheckCollisionPointRec(mouse, deleteRect);
             Color delCol = delHovered
                 ? (theme.IsLightMode ? new Color(185, 28, 28, 255) : new Color(244, 63, 94, 255))
                 : theme.TextMuted;
@@ -1322,18 +1371,17 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             if (!blocked && delHovered && Raylib.IsMouseButtonPressed(MouseButton.Left))
             {
                 _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
-                return true;
+                return CardClickAction.Delete;
             }
         }
 
         if (!blocked && isHovered && Raylib.IsMouseButtonPressed(MouseButton.Left))
         {
-            _searchFocused = false;
             _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
-            SelectSong(entry);
+            return CardClickAction.Select;
         }
 
-        return false;
+        return CardClickAction.None;
     }
 
     private void RenderRightDetails(MenuLayout layout, UiTheme theme, bool blocked)
@@ -1749,14 +1797,23 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         if (_thumbnailCache.TryGetValue(entry.Metadata.SongId, out Texture2D cached))
             return cached;
 
-        if (!File.Exists(entry.CoverFilePath))
+        if (_failedCoverSongIds.Contains(entry.Metadata.SongId))
             return null;
+
+        if (!File.Exists(entry.CoverFilePath))
+        {
+            _failedCoverSongIds.Add(entry.Metadata.SongId);
+            return null;
+        }
 
         try
         {
             byte[] bytes = File.ReadAllBytes(entry.CoverFilePath);
             if (!TryLoadImageFromBytes(bytes, out Image img))
+            {
+                _failedCoverSongIds.Add(entry.Metadata.SongId);
                 return null;
+            }
 
             try
             {
@@ -1770,7 +1827,10 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
                 Texture2D tex = Raylib.LoadTextureFromImage(img);
                 if (tex.Id == 0 || !Raylib.IsTextureValid(tex))
+                {
+                    _failedCoverSongIds.Add(entry.Metadata.SongId);
                     return null;
+                }
 
                 Raylib.SetTextureFilter(tex, TextureFilter.Bilinear);
                 Raylib.SetTextureWrap(tex, TextureWrap.Clamp);
@@ -1793,6 +1853,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         }
         catch
         {
+            _failedCoverSongIds.Add(entry.Metadata.SongId);
             return null;
         }
     }
@@ -1804,9 +1865,16 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
         _blurredSongId = entry.Metadata.SongId;
         _hasBlurredBg = false;
+        _blurDirty = false;
 
-        if (entry.IsBuiltInDemo || !entry.Metadata.HasCoverArt || string.IsNullOrWhiteSpace(entry.CoverFilePath) || !File.Exists(entry.CoverFilePath))
+        if (entry.IsBuiltInDemo ||
+            !entry.Metadata.HasCoverArt ||
+            string.IsNullOrWhiteSpace(entry.CoverFilePath) ||
+            _failedCoverSongIds.Contains(entry.Metadata.SongId) ||
+            !File.Exists(entry.CoverFilePath))
+        {
             return;
+        }
 
         if (!Raylib.IsShaderValid(_shaders.BlurShader))
             return;
@@ -1815,7 +1883,10 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         {
             byte[] bytes = File.ReadAllBytes(entry.CoverFilePath);
             if (!TryLoadImageFromBytes(bytes, out Image img))
+            {
+                _failedCoverSongIds.Add(entry.Metadata.SongId);
                 return;
+            }
 
             Texture2D srcTex;
             try
@@ -1828,7 +1899,10 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             }
 
             if (srcTex.Id == 0 || !Raylib.IsTextureValid(srcTex))
+            {
+                _failedCoverSongIds.Add(entry.Metadata.SongId);
                 return;
+            }
 
             try
             {
@@ -1909,6 +1983,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         float radius)
     {
         _shaders.SetBlurUniforms(direction, resolution, radius);
+        Rlgl.DrawRenderBatchActive();
         Raylib.BeginTextureMode(target);
         Raylib.ClearBackground(Color.Black);
         Raylib.BeginShaderMode(_shaders.BlurShader);
@@ -2117,6 +2192,13 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     }
 
     private sealed record PreviewDecodeResult(string SongId, DecodedMp3? Decoded, string? ErrorMessage);
+
+    private enum CardClickAction
+    {
+        None,
+        Select,
+        Delete
+    }
 
     private enum JobKind
     {

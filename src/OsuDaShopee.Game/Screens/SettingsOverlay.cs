@@ -169,8 +169,9 @@ public sealed class SettingsOverlay : IGameScreen
             13,
             UiTheme.WithAlpha(theme.TextMuted, eased));
 
+        bool headerInteractable = _activeDragId == 0;
         Rectangle closeBtn = new(drawModal.X + drawModal.Width - pad - 98f, drawModal.Y + 20f, 98f, 38f);
-        if (UiPrimitives.DrawButton(closeBtn, "Fechar", _fonts, theme, isPrimary: false, audio: _audio, fontSize: 15, alpha: eased))
+        if (UiPrimitives.DrawButton(closeBtn, "Fechar", _fonts, theme, isPrimary: false, audio: _audio, fontSize: 15, alpha: eased, interactable: headerInteractable))
         {
             _onClose();
             return;
@@ -190,7 +191,8 @@ public sealed class SettingsOverlay : IGameScreen
                 isSelected: _activeTab == SettingsTab.Visual,
                 audio: _audio,
                 fontSize: 15,
-                alpha: eased))
+                alpha: eased,
+                interactable: headerInteractable))
         {
             SwitchTab(SettingsTab.Visual);
         }
@@ -204,7 +206,8 @@ public sealed class SettingsOverlay : IGameScreen
                 isSelected: _activeTab == SettingsTab.Controls,
                 audio: _audio,
                 fontSize: 15,
-                alpha: eased))
+                alpha: eased,
+                interactable: headerInteractable))
         {
             SwitchTab(SettingsTab.Controls);
         }
@@ -218,7 +221,8 @@ public sealed class SettingsOverlay : IGameScreen
                 isSelected: _activeTab == SettingsTab.Audio,
                 audio: _audio,
                 fontSize: 15,
-                alpha: eased))
+                alpha: eased,
+                interactable: headerInteractable))
         {
             SwitchTab(SettingsTab.Audio);
         }
@@ -248,17 +252,18 @@ public sealed class SettingsOverlay : IGameScreen
 
         float innerW = contentViewport.Width - (maxScroll > 2f ? 12f : 0f);
         float startY = contentViewport.Y - _scrollOffset;
+        bool contentInteractable = Raylib.CheckCollisionPointRec(mouse, contentViewport);
 
         switch (_activeTab)
         {
             case SettingsTab.Visual:
-                RenderVisualTab(contentViewport.X, startY, innerW, theme, eased);
+                RenderVisualTab(contentViewport.X, startY, innerW, theme, eased, contentInteractable);
                 break;
             case SettingsTab.Controls:
-                RenderControlsTab(contentViewport.X, startY, innerW, theme, eased);
+                RenderControlsTab(contentViewport.X, startY, innerW, theme, eased, contentInteractable);
                 break;
             case SettingsTab.Audio:
-                RenderAudioTab(contentViewport.X, startY, innerW, theme, eased);
+                RenderAudioTab(contentViewport.X, startY, innerW, theme, eased, contentInteractable);
                 break;
         }
 
@@ -275,7 +280,7 @@ public sealed class SettingsOverlay : IGameScreen
         }
     }
 
-    private void RenderVisualTab(float x, float y, float width, UiTheme theme, float alpha)
+    private void RenderVisualTab(float x, float y, float width, UiTheme theme, float alpha, bool interactable)
     {
         bool changed = false;
 
@@ -313,7 +318,8 @@ public sealed class SettingsOverlay : IGameScreen
                     accentOverride: swatch,
                     audio: _audio,
                     fontSize: 14,
-                    alpha: alpha))
+                    alpha: alpha,
+                    interactable: interactable))
             {
                 _settings.Theme = item.Id;
                 _themes.SetTheme(item.Id);
@@ -339,7 +345,8 @@ public sealed class SettingsOverlay : IGameScreen
             theme,
             ref _activeDragId,
             ControlBackgroundDim,
-            alpha);
+            alpha,
+            interactable);
 
         if (MathF.Abs(newDim - _settings.BackgroundDim) > 0.002f)
         {
@@ -377,7 +384,8 @@ public sealed class SettingsOverlay : IGameScreen
                     isSelected: _settings.FpsCap == fps.Mode,
                     audio: _audio,
                     fontSize: 14,
-                    alpha: alpha))
+                    alpha: alpha,
+                    interactable: interactable))
             {
                 _settings.FpsCap = fps.Mode;
                 _applyFpsCap(fps.Mode);
@@ -396,7 +404,8 @@ public sealed class SettingsOverlay : IGameScreen
             theme,
             _audio,
             16,
-            alpha);
+            alpha,
+            interactable);
 
         if (newNoFail != _settings.NoFailEnabled)
         {
@@ -408,7 +417,7 @@ public sealed class SettingsOverlay : IGameScreen
             SaveSettingsSafe();
     }
 
-    private void RenderControlsTab(float x, float y, float width, UiTheme theme, float alpha)
+    private void RenderControlsTab(float x, float y, float width, UiTheme theme, float alpha, bool interactable)
     {
         bool changed = false;
 
@@ -421,7 +430,8 @@ public sealed class SettingsOverlay : IGameScreen
             theme,
             _audio,
             15,
-            alpha);
+            alpha,
+            interactable);
         if (newRaw != _settings.RawInputEnabled)
         {
             _settings.RawInputEnabled = newRaw;
@@ -441,7 +451,8 @@ public sealed class SettingsOverlay : IGameScreen
             theme,
             ref _activeDragId,
             ControlMouseSensitivity,
-            alpha);
+            alpha,
+            interactable);
         if (MathF.Abs(newSens - _settings.MouseSensitivity) > 0.002f)
         {
             _settings.MouseSensitivity = newSens;
@@ -458,7 +469,8 @@ public sealed class SettingsOverlay : IGameScreen
             theme,
             _audio,
             15,
-            alpha);
+            alpha,
+            interactable);
         if (newDisableMouse != _settings.DisableMouseButtonsInGameplay)
         {
             _settings.DisableMouseButtonsInGameplay = newDisableMouse;
@@ -479,7 +491,8 @@ public sealed class SettingsOverlay : IGameScreen
             theme,
             ref _activeDragId,
             ControlCursorSize,
-            alpha);
+            alpha,
+            interactable);
         if (MathF.Abs(newCursorSize - _settings.CursorSize) > 0.002f)
         {
             _settings.CursorSize = newCursorSize;
@@ -504,7 +517,8 @@ public sealed class SettingsOverlay : IGameScreen
             theme,
             _audio,
             15,
-            alpha);
+            alpha,
+            interactable);
         if (newTrail != _settings.CursorTrailEnabled)
         {
             _settings.CursorTrailEnabled = newTrail;
@@ -521,16 +535,16 @@ public sealed class SettingsOverlay : IGameScreen
         float keyW = (width - colGap) * 0.5f;
         float keyH = 44f;
 
-        DrawKeybindRow(new Rectangle(x, y, keyW, keyH), "Tecla 1 (Hit)", _settings.Key1, RemapTarget.Key1, theme, alpha);
-        DrawKeybindRow(new Rectangle(x + keyW + colGap, y, keyW, keyH), "Tecla 2 (Hit)", _settings.Key2, RemapTarget.Key2, theme, alpha);
-        DrawKeybindRow(new Rectangle(x, y + keyH + rowGap, keyW, keyH), "Tecla de Pausa", _settings.PauseKey, RemapTarget.PauseKey, theme, alpha);
-        DrawKeybindRow(new Rectangle(x + keyW + colGap, y + keyH + rowGap, keyW, keyH), "Tecla de Retry", _settings.RetryKey, RemapTarget.RetryKey, theme, alpha);
+        DrawKeybindRow(new Rectangle(x, y, keyW, keyH), "Tecla 1 (Hit)", _settings.Key1, RemapTarget.Key1, theme, alpha, interactable);
+        DrawKeybindRow(new Rectangle(x + keyW + colGap, y, keyW, keyH), "Tecla 2 (Hit)", _settings.Key2, RemapTarget.Key2, theme, alpha, interactable);
+        DrawKeybindRow(new Rectangle(x, y + keyH + rowGap, keyW, keyH), "Tecla de Pausa", _settings.PauseKey, RemapTarget.PauseKey, theme, alpha, interactable);
+        DrawKeybindRow(new Rectangle(x + keyW + colGap, y + keyH + rowGap, keyW, keyH), "Tecla de Retry", _settings.RetryKey, RemapTarget.RetryKey, theme, alpha, interactable);
 
         if (changed)
             SaveSettingsSafe();
     }
 
-    private void RenderAudioTab(float x, float y, float width, UiTheme theme, float alpha)
+    private void RenderAudioTab(float x, float y, float width, UiTheme theme, float alpha, bool interactable)
     {
         bool changed = false;
 
@@ -545,7 +559,8 @@ public sealed class SettingsOverlay : IGameScreen
             theme,
             ref _activeDragId,
             ControlMasterVolume,
-            alpha);
+            alpha,
+            interactable);
         if (MathF.Abs(newMaster - _settings.MasterVolume) > 0.002f)
         {
             _settings.MasterVolume = newMaster;
@@ -564,7 +579,8 @@ public sealed class SettingsOverlay : IGameScreen
             theme,
             ref _activeDragId,
             ControlMusicVolume,
-            alpha);
+            alpha,
+            interactable);
         if (MathF.Abs(newMusic - _settings.MusicVolume) > 0.002f)
         {
             _settings.MusicVolume = newMusic;
@@ -583,7 +599,8 @@ public sealed class SettingsOverlay : IGameScreen
             theme,
             ref _activeDragId,
             ControlSfxVolume,
-            alpha);
+            alpha,
+            interactable);
         if (MathF.Abs(newSfx - _settings.SfxVolume) > 0.002f)
         {
             _settings.SfxVolume = newSfx;
@@ -604,7 +621,8 @@ public sealed class SettingsOverlay : IGameScreen
             theme,
             ref _activeDragId,
             ControlAudioOffset,
-            alpha);
+            alpha,
+            interactable);
         if (Math.Abs(newOffset - _settings.GlobalAudioOffsetMs) > 0.25)
         {
             _settings.GlobalAudioOffsetMs = Math.Round(newOffset);
@@ -632,7 +650,8 @@ public sealed class SettingsOverlay : IGameScreen
                 isSelected: _beatTestActive,
                 audio: _audio,
                 fontSize: 15,
-                alpha: alpha))
+                alpha: alpha,
+                interactable: interactable))
         {
             _beatTestActive = !_beatTestActive;
             _beatTestClockMs = 0.0;
@@ -681,7 +700,7 @@ public sealed class SettingsOverlay : IGameScreen
             UiTheme.WithAlpha(theme.TextMuted, alpha));
     }
 
-    private void DrawKeybindRow(Rectangle rect, string label, int keyCode, RemapTarget target, UiTheme theme, float alpha)
+    private void DrawKeybindRow(Rectangle rect, string label, int keyCode, RemapTarget target, UiTheme theme, float alpha, bool interactable)
     {
         bool capturing = _remapTarget == target;
         string keyText = capturing ? "Pressione uma tecla..." : InputManager.GetKeyDisplayName(keyCode);
@@ -709,7 +728,8 @@ public sealed class SettingsOverlay : IGameScreen
                 isSelected: capturing,
                 audio: _audio,
                 fontSize: capturing ? 12 : 14,
-                alpha: alpha))
+                alpha: alpha,
+                interactable: interactable))
         {
             _remapTarget = capturing ? RemapTarget.None : target;
             // Drain any buffered key press from earlier clicks
