@@ -12,8 +12,35 @@ public sealed class LibrarySongEntry
     public string AudioFilePath { get; init; } = string.Empty;
     public string? CoverFilePath { get; init; }
     public Dictionary<DifficultyPreset, Beatmap> Beatmaps { get; set; } = new();
+    public List<Beatmap> AllBeatmaps { get; set; } = new();
     public Dictionary<DifficultyPreset, PlayScoreRecord> BestScores { get; set; } = new();
+    public Dictionary<string, PlayScoreRecord> BestScoresById { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool IsBuiltInDemo { get; init; }
+
+    public IReadOnlyList<Beatmap> GetOrderedBeatmaps()
+    {
+        if (AllBeatmaps.Count > 0)
+            return AllBeatmaps;
+
+        var list = new List<Beatmap>(Beatmaps.Count);
+        foreach (DifficultyPreset diff in new[] { DifficultyPreset.Easy, DifficultyPreset.Normal, DifficultyPreset.Hard })
+        {
+            if (Beatmaps.TryGetValue(diff, out Beatmap? m))
+                list.Add(m);
+        }
+        return list;
+    }
+
+    public PlayScoreRecord? GetBestScore(Beatmap map)
+    {
+        if (!string.IsNullOrWhiteSpace(map.Id) && BestScoresById.TryGetValue(map.Id, out PlayScoreRecord? byId))
+            return byId;
+
+        if (!map.IsImportedOsu && BestScores.TryGetValue(map.Difficulty, out PlayScoreRecord? byDiff))
+            return byDiff;
+
+        return null;
+    }
 }
 
 /// <summary>
@@ -29,6 +56,8 @@ public sealed class LibraryStore
     private const string CoverFileName = "cover.bin";
     private const string MetadataFileName = "metadata.json";
     private const string ScoresFileName = "scores.json";
+    private const string ScoresByIdFileName = "scores-by-id.json";
+    private const string OsuBeatmapsFileName = "osu-beatmaps.json";
 
     public LibraryStore(string rootDir)
     {
@@ -168,7 +197,80 @@ public sealed class LibraryStore
             AudioFilePath = audioPath,
             CoverFilePath = coverPath,
             Beatmaps = savedBeatmaps,
+            AllBeatmaps = OrderByDifficultyAndSr(savedBeatmaps.Values),
             BestScores = emptyScores,
+            BestScoresById = new Dictionary<string, PlayScoreRecord>(StringComparer.OrdinalIgnoreCase),
+            IsBuiltInDemo = false
+        };
+    }
+
+    public LibrarySongEntry SaveImportedOsz(
+        byte[] audioBytes,
+        string audioExtension,
+        BeatmapSetMetadata metadata,
+        byte[]? coverArtBytes,
+        IReadOnlyList<Beatmap> beatmaps)
+    {
+        ArgumentNullException.ThrowIfNull(audioBytes);
+        ArgumentNullException.ThrowIfNull(metadata);
+        ArgumentNullException.ThrowIfNull(beatmaps);
+
+        if (audioBytes.Length == 0)
+            throw new ArgumentException("Audio data cannot be empty.", nameof(audioBytes));
+        if (beatmaps.Count == 0)
+            throw new ArgumentException("At least one osu!standard beatmap is required.", nameof(beatmaps));
+
+        Directory.CreateDirectory(LibraryDirectory);
+
+        string songId = ResolveUniqueSongId(metadata.SongId, metadata.Title);
+        string folderPath = Path.Combine(LibraryDirectory, songId);
+        Directory.CreateDirectory(folderPath);
+
+        string cleanExt = string.IsNullOrWhiteSpace(audioExtension) ? ".mp3" : audioExtension.Trim().ToLowerInvariant();
+        if (!cleanExt.StartsWith('.')) cleanExt = "." + cleanExt;
+        string audioPath = Path.Combine(folderPath, "audio" + cleanExt);
+        WriteBytesAtomic(audioPath, audioBytes);
+
+        bool hasCover = coverArtBytes is { Length: > 0 };
+        string? coverPath = null;
+        if (hasCover)
+        {
+            coverPath = Path.Combine(folderPath, CoverFileName);
+            WriteBytesAtomic(coverPath, coverArtBytes!);
+        }
+
+        metadata.SongId = songId;
+        metadata.HasCoverArt = hasCover;
+        metadata.IsImportedOsu = true;
+
+        var ordered = beatmaps.OrderBy(b => b.StarRating).ThenBy(b => b.DisplayDifficultyName, StringComparer.OrdinalIgnoreCase).ToList();
+        var presetMap = new Dictionary<DifficultyPreset, Beatmap>();
+        foreach (Beatmap map in ordered)
+            presetMap[map.Difficulty] = map;
+
+        WriteTextAtomic(
+            Path.Combine(folderPath, MetadataFileName),
+            JsonSerializer.Serialize(metadata, BeatmapJson.Options));
+
+        WriteTextAtomic(
+            Path.Combine(folderPath, OsuBeatmapsFileName),
+            JsonSerializer.Serialize(ordered, BeatmapJson.Options));
+
+        var emptyScoresById = new Dictionary<string, PlayScoreRecord>(StringComparer.OrdinalIgnoreCase);
+        WriteTextAtomic(
+            Path.Combine(folderPath, ScoresByIdFileName),
+            JsonSerializer.Serialize(emptyScoresById, BeatmapJson.Options));
+
+        return new LibrarySongEntry
+        {
+            Metadata = metadata,
+            FolderPath = folderPath,
+            AudioFilePath = audioPath,
+            CoverFilePath = coverPath,
+            Beatmaps = presetMap,
+            AllBeatmaps = ordered,
+            BestScores = new Dictionary<DifficultyPreset, PlayScoreRecord>(),
+            BestScoresById = emptyScoresById,
             IsBuiltInDemo = false
         };
     }
@@ -182,16 +284,48 @@ public sealed class LibraryStore
             throw new ArgumentException("At least one beatmap difficulty is required.", nameof(newBeatmaps));
 
         entry.Beatmaps = new Dictionary<DifficultyPreset, Beatmap>(newBeatmaps);
+        entry.AllBeatmaps = OrderByDifficultyAndSr(newBeatmaps.Values);
         if (entry.IsBuiltInDemo || string.IsNullOrWhiteSpace(entry.FolderPath))
             return;
 
         Directory.CreateDirectory(entry.FolderPath);
+        WriteTextAtomic(
+            Path.Combine(entry.FolderPath, MetadataFileName),
+            JsonSerializer.Serialize(entry.Metadata, BeatmapJson.Options));
         foreach ((DifficultyPreset diff, Beatmap map) in newBeatmaps)
         {
             WriteTextAtomic(
                 Path.Combine(entry.FolderPath, GetDifficultyFileName(diff)),
                 JsonSerializer.Serialize(map, BeatmapJson.Options));
         }
+    }
+
+    public bool SaveBestScoreById(LibrarySongEntry entry, Beatmap beatmap, PlayScoreRecord score)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        ArgumentNullException.ThrowIfNull(beatmap);
+        ArgumentNullException.ThrowIfNull(score);
+
+        if (!beatmap.IsImportedOsu)
+        {
+            bool improved = SaveBestScore(entry, beatmap.Difficulty, score);
+            if (improved && !string.IsNullOrWhiteSpace(beatmap.Id))
+                entry.BestScoresById[beatmap.Id] = score;
+            return improved;
+        }
+
+        string key = !string.IsNullOrWhiteSpace(beatmap.Id) ? beatmap.Id : beatmap.DisplayDifficultyName;
+        if (entry.BestScoresById.TryGetValue(key, out PlayScoreRecord? existing) && score.Score <= existing.Score)
+            return false;
+
+        entry.BestScoresById[key] = score;
+        if (!entry.IsBuiltInDemo && !string.IsNullOrWhiteSpace(entry.FolderPath))
+        {
+            string path = Path.Combine(entry.FolderPath, ScoresByIdFileName);
+            WriteTextAtomic(path, JsonSerializer.Serialize(entry.BestScoresById, BeatmapJson.Options));
+        }
+
+        return true;
     }
 
     public bool SaveBestScore(LibrarySongEntry entry, DifficultyPreset difficulty, PlayScoreRecord score)
@@ -235,8 +369,8 @@ public sealed class LibraryStore
         try
         {
             string metadataPath = Path.Combine(folderPath, MetadataFileName);
-            string audioPath = Path.Combine(folderPath, AudioFileName);
-            if (!File.Exists(metadataPath) || !File.Exists(audioPath))
+            string? audioPath = FindAudioFileInFolder(folderPath);
+            if (!File.Exists(metadataPath) || audioPath is null)
                 return null;
 
             string metadataJson = File.ReadAllText(metadataPath, Encoding.UTF8);
@@ -248,21 +382,43 @@ public sealed class LibraryStore
                 metadata.SongId = Path.GetFileName(folderPath);
 
             var beatmaps = new Dictionary<DifficultyPreset, Beatmap>(3);
-            foreach (DifficultyPreset diff in Enum.GetValues<DifficultyPreset>())
+            var allBeatmaps = new List<Beatmap>();
+
+            string osuMapsPath = Path.Combine(folderPath, OsuBeatmapsFileName);
+            if (File.Exists(osuMapsPath))
             {
-                string diffPath = Path.Combine(folderPath, GetDifficultyFileName(diff));
-                if (!File.Exists(diffPath))
-                    continue;
+                string osuJson = File.ReadAllText(osuMapsPath, Encoding.UTF8);
+                List<Beatmap>? loadedList = JsonSerializer.Deserialize<List<Beatmap>>(osuJson, BeatmapJson.Options);
+                if (loadedList is not null)
+                {
+                    foreach (Beatmap map in loadedList)
+                    {
+                        map.IsImportedOsu = true;
+                        allBeatmaps.Add(map);
+                        beatmaps[map.Difficulty] = map;
+                    }
+                    allBeatmaps.Sort(static (a, b) => a.StarRating.CompareTo(b.StarRating));
+                }
+            }
+            else
+            {
+                foreach (DifficultyPreset diff in Enum.GetValues<DifficultyPreset>())
+                {
+                    string diffPath = Path.Combine(folderPath, GetDifficultyFileName(diff));
+                    if (!File.Exists(diffPath))
+                        continue;
 
-                string mapJson = File.ReadAllText(diffPath, Encoding.UTF8);
-                Beatmap? map = JsonSerializer.Deserialize<Beatmap>(mapJson, BeatmapJson.Options);
-                if (map is null)
-                    return null;
+                    string mapJson = File.ReadAllText(diffPath, Encoding.UTF8);
+                    Beatmap? map = JsonSerializer.Deserialize<Beatmap>(mapJson, BeatmapJson.Options);
+                    if (map is null)
+                        return null;
 
-                beatmaps[diff] = map;
+                    beatmaps[diff] = map;
+                }
+                allBeatmaps = OrderByDifficultyAndSr(beatmaps.Values);
             }
 
-            if (beatmaps.Count == 0)
+            if (allBeatmaps.Count == 0)
                 return null;
 
             string coverPathCandidate = Path.Combine(folderPath, CoverFileName);
@@ -270,6 +426,7 @@ public sealed class LibraryStore
             metadata.HasCoverArt = coverPath is not null;
 
             Dictionary<DifficultyPreset, PlayScoreRecord> scores = LoadScoresFile(Path.Combine(folderPath, ScoresFileName));
+            Dictionary<string, PlayScoreRecord> scoresById = LoadScoresByIdFile(Path.Combine(folderPath, ScoresByIdFileName));
 
             return new LibrarySongEntry
             {
@@ -278,7 +435,9 @@ public sealed class LibraryStore
                 AudioFilePath = audioPath,
                 CoverFilePath = coverPath,
                 Beatmaps = beatmaps,
+                AllBeatmaps = allBeatmaps,
                 BestScores = scores,
+                BestScoresById = scoresById,
                 IsBuiltInDemo = false
             };
         }
@@ -304,6 +463,44 @@ public sealed class LibraryStore
             return new Dictionary<DifficultyPreset, PlayScoreRecord>();
         }
     }
+
+    private static Dictionary<string, PlayScoreRecord> LoadScoresByIdFile(string path)
+    {
+        if (!File.Exists(path))
+            return new Dictionary<string, PlayScoreRecord>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            string json = File.ReadAllText(path, Encoding.UTF8);
+            var loaded = JsonSerializer.Deserialize<Dictionary<string, PlayScoreRecord>>(json, BeatmapJson.Options);
+            return loaded is not null
+                ? new Dictionary<string, PlayScoreRecord>(loaded, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, PlayScoreRecord>(StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return new Dictionary<string, PlayScoreRecord>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    private static string? FindAudioFileInFolder(string folderPath)
+    {
+        string mp3 = Path.Combine(folderPath, AudioFileName);
+        if (File.Exists(mp3))
+            return mp3;
+
+        foreach (string ext in new[] { ".wav", ".ogg", ".m4a" })
+        {
+            string candidate = Path.Combine(folderPath, "audio" + ext);
+            if (File.Exists(candidate))
+                return candidate;
+        }
+
+        return null;
+    }
+
+    private static List<Beatmap> OrderByDifficultyAndSr(IEnumerable<Beatmap> maps) =>
+        maps.OrderBy(m => (int)m.Difficulty).ThenBy(m => m.StarRating).ToList();
 
     private string ResolveUniqueSongId(string? preferredSongId, string? title)
     {

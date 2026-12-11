@@ -16,9 +16,9 @@ public static class NativeFileDialog
     private const int OfnExplorer = 0x00080000;
     private const int MaxFileChars = 4096;
 
-    public static string? OpenMp3FileDialog(IntPtr? ownerHwnd = null, string title = "Select MP3 Track")
+    public static string? OpenMp3FileDialog(IntPtr? ownerHwnd = null, string title = "Importar Música (.mp3) ou Mapa osu! (.osz / .osu)")
     {
-        const string filter = "MP3 Audio (*.mp3)\0*.mp3\0All Files (*.*)\0*.*\0\0";
+        const string filter = "Músicas e Mapas (*.mp3;*.osz;*.osu)\0*.mp3;*.osz;*.osu\0MP3 Audio (*.mp3)\0*.mp3\0osu! Beatmap (*.osz;*.osu)\0*.osz;*.osu\0All Files (*.*)\0*.*\0\0";
 
         IntPtr filterPtr = IntPtr.Zero;
         IntPtr filePtr = IntPtr.Zero;

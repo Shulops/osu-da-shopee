@@ -27,7 +27,8 @@ public sealed record SelectedNoteEvent(
 /// </summary>
 public sealed class OnsetSelector
 {
-    private const double GridSnapToleranceMs = 28.0;
+    private const double GridSnapToleranceMs = 26.0;
+    private const double TripletSnapToleranceMs = 18.0;
     private const double CoalesceToleranceMs = 30.0;
     private const double PhraseGapThresholdMs = 1200.0;
     private const int MaxHardBurstLength = 7;
@@ -100,6 +101,7 @@ public sealed class OnsetSelector
         float p95Sig = PercentilePositive(signal, 0.95f);
 
         // 3. Adaptive local peak picking across combined signal and active sub-bands
+        // Tighter prominence & noise floors prevent compressed-audio hiss spam and align circles strictly to audible hits.
         var rawCandidates = new List<CandidatePeak>();
         CollectAdaptivePeaks(
             signal,
@@ -107,55 +109,55 @@ public sealed class OnsetSelector
             durationMs,
             kStd: difficulty switch
             {
-                DifficultyPreset.Easy => 1.15f,
-                DifficultyPreset.Normal => 0.65f,
-                DifficultyPreset.Hard => 0.35f,
-                _ => 0.65f
+                DifficultyPreset.Easy => 1.25f,
+                DifficultyPreset.Normal => 0.85f,
+                DifficultyPreset.Hard => 0.55f,
+                _ => 0.85f
             },
             minAbsFloor: difficulty switch
             {
-                DifficultyPreset.Easy => MathF.Max(0.09f, 0.22f * maxSig),
-                DifficultyPreset.Normal => MathF.Max(0.05f, 0.09f * maxSig),
-                DifficultyPreset.Hard => MathF.Max(0.035f, 0.055f * maxSig),
-                _ => 0.05f
+                DifficultyPreset.Easy => MathF.Max(0.10f, 0.24f * maxSig),
+                DifficultyPreset.Normal => MathF.Max(0.06f, 0.13f * maxSig),
+                DifficultyPreset.Hard => MathF.Max(0.045f, 0.085f * maxSig),
+                _ => 0.06f
             },
             weightMultiplier: 1.0f,
             rawCandidates);
 
         if (difficulty != DifficultyPreset.Easy)
         {
-            float bandK = difficulty == DifficultyPreset.Hard ? 0.38f : 0.72f;
-            float bandFloorFrac = difficulty == DifficultyPreset.Hard ? 0.09f : 0.14f;
+            float bandK = difficulty == DifficultyPreset.Hard ? 0.62f : 0.92f;
+            float bandFloorFrac = difficulty == DifficultyPreset.Hard ? 0.14f : 0.20f;
 
             if (snareGain > 0f)
-                CollectAdaptivePeaks(snare, frameDurationMs, durationMs, bandK, MathF.Max(0.05f, bandFloorFrac * maxSnare), snareGain * 0.9f, rawCandidates);
+                CollectAdaptivePeaks(snare, frameDurationMs, durationMs, bandK, MathF.Max(0.06f, bandFloorFrac * maxSnare), snareGain * 0.92f, rawCandidates);
 
             if (melodyGain > 0f)
-                CollectAdaptivePeaks(melody, frameDurationMs, durationMs, bandK, MathF.Max(0.045f, bandFloorFrac * maxMelody), melodyGain * 0.85f, rawCandidates);
+                CollectAdaptivePeaks(melody, frameDurationMs, durationMs, bandK + 0.08f, MathF.Max(0.055f, (bandFloorFrac + 0.03f) * maxMelody), melodyGain * 0.82f, rawCandidates);
 
-            if (highGain > 0f)
+            if (highGain > 0f && difficulty == DifficultyPreset.Hard)
             {
-                float highK = difficulty == DifficultyPreset.Hard ? 0.32f : 0.82f;
-                float highFloor = difficulty == DifficultyPreset.Hard
-                    ? MathF.Max(0.035f, 0.08f * maxHigh)
-                    : MathF.Max(0.06f, 0.18f * maxHigh);
-                float highWeight = difficulty == DifficultyPreset.Hard ? highGain * 0.95f : highGain * 0.75f;
-                CollectAdaptivePeaks(high, frameDurationMs, durationMs, highK, highFloor, highWeight, rawCandidates);
+                float highFloor = MathF.Max(0.05f, 0.14f * maxHigh);
+                CollectAdaptivePeaks(high, frameDurationMs, durationMs, 0.52f, highFloor, highGain * 0.88f, rawCandidates);
             }
         }
 
-        // 4. Multi-TimingPoint grid snapping (+/- 28 ms) & subdivision filtering
+        // 4. Multi-TimingPoint grid snapping (+/- 26 ms) & subdivision filtering
         var snappedCandidates = SnapAndFilterCandidates(
             rawCandidates,
             timingPoints,
             difficulty,
             durationMs,
             frameDurationMs,
+            signal,
+            combinedPerc,
             kick,
             snare,
             high,
             melody,
             maxKick,
+            maxPerc,
+            maxSig,
             p95Sig,
             kickGain,
             snareGain,
@@ -398,11 +400,15 @@ public sealed class OnsetSelector
         DifficultyPreset difficulty,
         double durationMs,
         double frameDurationMs,
+        float[] signal,
+        float[] combinedPerc,
         float[] kick,
         float[] snare,
         float[] high,
         float[] melody,
         float maxKick,
+        float maxPerc,
+        float maxSig,
         float p95Sig,
         float kickGain,
         float snareGain,
@@ -410,11 +416,23 @@ public sealed class OnsetSelector
         float melodyGain)
     {
         var snapped = new List<SnappedPeak>(rawCandidates.Count);
-        int div = difficulty == DifficultyPreset.Hard ? 4 : 2;
+        const int div = 4; // Always evaluate 1/4-beat grid so 3-3-2 Funk/Pop syncopations snap cleanly!
         double maxEventTimeMs = System.Math.Max(0.0, durationMs - 60.0);
 
         foreach (CandidatePeak peak in rawCandidates)
         {
+            int frame = System.Math.Clamp(peak.Frame, 0, kick.Length - 1);
+
+            // Suppress phantom MP3 decoder/intro edge blips in the first 120ms unless genuinely loud in raw audio
+            if (peak.TimeMs < 120.0)
+            {
+                bool quietIntroBlip = maxPerc > 1e-4f
+                    ? MaxNeighborhood(combinedPerc, frame, 1) < 0.55f * maxPerc
+                    : MaxNeighborhood(signal, frame, 1) < 0.65f * maxSig;
+                if (quietIntroBlip)
+                    continue;
+            }
+
             TimingPoint tp = TimingPointUtility.GetAt(timingPoints, peak.TimeMs);
             double beatLengthMs = tp.BeatLengthMs;
             double stepMs = beatLengthMs / div;
@@ -422,12 +440,17 @@ public sealed class OnsetSelector
             double snappedTimeMs = tp.StartTimeMs + k * stepMs;
             double snapErrorMs = System.Math.Abs(snappedTimeMs - peak.TimeMs);
 
+            // Also check 1/3 triplet grid on Normal/Hard when a strong peak falls right on a triplet
+            double tripletStepMs = beatLengthMs / 3.0;
+            double kTriplet = System.Math.Round((peak.TimeMs - tp.StartTimeMs) / tripletStepMs);
+            double tripletTimeMs = tp.StartTimeMs + kTriplet * tripletStepMs;
+            double tripletErrorMs = System.Math.Abs(tripletTimeMs - peak.TimeMs);
+
             double finalTimeMs;
             float subWeight;
             bool isQuarterStep = false;
             bool isOffGrid = false;
 
-            int frame = System.Math.Clamp(peak.Frame, 0, kick.Length - 1);
             float localKick = MaxNeighborhood(kick, frame, 1);
 
             if (snapErrorMs <= GridSnapToleranceMs && snappedTimeMs >= 0.0 && snappedTimeMs <= maxEventTimeMs)
@@ -435,50 +458,67 @@ public sealed class OnsetSelector
                 finalTimeMs = snappedTimeMs;
                 int mod = ((int)System.Math.Round(k) % div + div) % div;
 
-                if (div == 2)
+                if (mod == 0)
                 {
-                    if (mod == 0)
+                    subWeight = 1.22f; // Strong downbeat priority without drowning dominant syncopated kicks
+                }
+                else if (mod == 2)
+                {
+                    if (difficulty == DifficultyPreset.Easy)
                     {
-                        subWeight = 1.25f;
+                        bool strongOffbeat = peak.Strength >= 0.58f * p95Sig
+                            || (maxKick > 0f && localKick >= 0.42f * maxKick);
+                        if (!strongOffbeat)
+                            continue;
                     }
-                    else
-                    {
-                        if (difficulty == DifficultyPreset.Easy)
-                        {
-                            bool strongOffbeat = peak.Strength >= 0.62f * p95Sig
-                                || (maxKick > 0f && localKick >= 0.45f * maxKick);
-                            if (!strongOffbeat)
-                                continue;
-                        }
-                        subWeight = 1.10f;
-                    }
+                    subWeight = 1.12f;
                 }
                 else
                 {
-                    if (mod == 0)
+                    // 1/4 or 3/4 syncopation (e.g. Brazilian Funk 3-3-2 / Pop tresillo)
+                    if (difficulty == DifficultyPreset.Easy)
                     {
-                        subWeight = 1.25f;
+                        bool hugeSyncopation = peak.Strength >= 0.78f * p95Sig
+                            || (maxKick > 0f && localKick >= 0.62f * maxKick);
+                        if (!hugeSyncopation)
+                            continue;
+                        subWeight = 0.96f;
                     }
-                    else if (mod == 2)
+                    else if (difficulty == DifficultyPreset.Normal)
                     {
-                        subWeight = 1.12f;
+                        bool strongSyncopation = peak.Strength >= 0.50f * p95Sig
+                            || (maxKick > 0f && localKick >= 0.38f * maxKick);
+                        if (!strongSyncopation)
+                            continue;
+                        subWeight = 1.08f;
+                        isQuarterStep = true;
                     }
                     else
                     {
-                        subWeight = 1.0f;
+                        subWeight = 1.00f;
                         isQuarterStep = true;
                     }
                 }
             }
+            else if (difficulty != DifficultyPreset.Easy
+                     && tripletErrorMs <= TripletSnapToleranceMs
+                     && tripletTimeMs >= 0.0
+                     && tripletTimeMs <= maxEventTimeMs
+                     && peak.Strength >= 0.62f * p95Sig)
+            {
+                finalTimeMs = tripletTimeMs;
+                subWeight = 0.95f;
+                isQuarterStep = true;
+            }
             else
             {
-                // Outside +/- 28 ms: preserve only strong off-grid transients
-                float offGridMin = difficulty == DifficultyPreset.Easy ? 0.72f * p95Sig : 0.48f * p95Sig;
+                // Strict off-grid rejection: keep only rare unmistakable transients so notes stay musically locked
+                float offGridMin = difficulty == DifficultyPreset.Easy ? 0.95f * p95Sig : 0.88f * p95Sig;
                 if (peak.Strength < offGridMin || peak.TimeMs > maxEventTimeMs)
                     continue;
 
                 finalTimeMs = peak.TimeMs;
-                subWeight = 0.92f;
+                subWeight = 0.85f;
                 isOffGrid = true;
             }
 

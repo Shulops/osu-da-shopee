@@ -31,6 +31,7 @@ public sealed class SettingsOverlay : IGameScreen
     private readonly AudioEngine _audio;
     private readonly SliderRenderer _sliders;
     private readonly Action<FpsCapMode> _applyFpsCap;
+    private readonly Action<DisplayMode>? _applyDisplayMode;
     private readonly Action _onClose;
 
     private SettingsTab _activeTab = SettingsTab.Visual;
@@ -54,7 +55,8 @@ public sealed class SettingsOverlay : IGameScreen
         AudioEngine audio,
         SliderRenderer sliders,
         Action<FpsCapMode> applyFpsCap,
-        Action onClose)
+        Action onClose,
+        Action<DisplayMode>? applyDisplayMode = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(store);
@@ -72,6 +74,7 @@ public sealed class SettingsOverlay : IGameScreen
         _audio = audio;
         _sliders = sliders;
         _applyFpsCap = applyFpsCap;
+        _applyDisplayMode = applyDisplayMode;
         _onClose = onClose;
     }
 
@@ -401,7 +404,45 @@ public sealed class SettingsOverlay : IGameScreen
 
         y += fpsBtnH + 22f;
 
-        // 4. No-Fail toggle
+        // 4. Display Mode / Resolution selector (Full HD crisp DPI-aware)
+        _fonts.DrawText("Resolução e Modo de Tela (F11 alterna Tela Cheia)", new Vector2(x + 4f, y), 15, UiTheme.WithAlpha(theme.TextMuted, alpha), bold: true);
+        y += 26f;
+
+        (DisplayMode Mode, string Label)[] displayModes =
+        [
+            (DisplayMode.BorderlessFullscreen, "Tela Cheia Full HD"),
+            (DisplayMode.Windowed1080p, "Janela 1920x1080"),
+            (DisplayMode.Windowed720p, "Janela 1280x720")
+        ];
+
+        float dispBtnW = (width - gap * 2f) / 3f;
+        float dispBtnH = 42f;
+        for (int i = 0; i < displayModes.Length; i++)
+        {
+            var dm = displayModes[i];
+            Rectangle r = new(x + i * (dispBtnW + gap), y, dispBtnW, dispBtnH);
+            if (UiPrimitives.DrawButton(
+                    r,
+                    dm.Label,
+                    _fonts,
+                    theme,
+                    isPrimary: false,
+                    isSelected: _settings.DisplayMode == dm.Mode,
+                    audio: _audio,
+                    fontSize: 14,
+                    alpha: alpha,
+                    interactable: interactable))
+            {
+                _settings.DisplayMode = dm.Mode;
+                _applyDisplayMode?.Invoke(dm.Mode);
+                _sliders.InvalidateAll();
+                changed = true;
+            }
+        }
+
+        y += dispBtnH + 22f;
+
+        // 5. No-Fail toggle
         bool newNoFail = UiPrimitives.DrawToggle(
             new Rectangle(x, y, width, 46f),
             "Modo No-Fail (impede falha por HP zerado)",
@@ -830,17 +871,17 @@ public sealed class SettingsOverlay : IGameScreen
 
     private static float GetTabContentHeight(SettingsTab tab) => tab switch
     {
-        SettingsTab.Visual => 350f,
+        SettingsTab.Visual => 440f,
         SettingsTab.Controls => 410f,
         SettingsTab.Audio => 375f,
-        _ => 360f
+        _ => 380f
     };
 
     private static void ComputeModalRect(int screenW, int screenH, out Rectangle modal)
     {
-        float modalW = Math.Clamp(screenW * 0.66f, 640f, 820f);
+        float modalW = Math.Clamp(screenW * 0.62f, 660f, 880f);
         modalW = Math.Min(modalW, Math.Max(320f, screenW - 32f));
-        float modalH = Math.Clamp(screenH * 0.84f, 480f, 590f);
+        float modalH = Math.Clamp(screenH * 0.84f, 500f, 680f);
         modalH = Math.Min(modalH, Math.Max(320f, screenH - 32f));
         modal = new Rectangle((screenW - modalW) * 0.5f, (screenH - modalH) * 0.5f, modalW, modalH);
     }

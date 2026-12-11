@@ -25,7 +25,8 @@ public enum SliderCurveType
 {
     Linear,
     Bezier,
-    CatmullRom
+    CatmullRom,
+    PerfectCircle
 }
 
 public enum Grade
@@ -92,6 +93,9 @@ public sealed class Beatmap
 
     public string Id { get; set; } = string.Empty;
     public DifficultyPreset Difficulty { get; set; }
+    public string DifficultyName { get; set; } = string.Empty;
+    public bool IsImportedOsu { get; set; }
+    public string Creator { get; set; } = string.Empty;
     public float Ar { get; set; }
     public float Cs { get; set; }
     public float Od { get; set; }
@@ -102,6 +106,10 @@ public sealed class Beatmap
     public int Seed { get; set; }
     public List<TimingPoint> TimingPoints { get; set; } = new();
     public List<HitObject> Objects { get; set; } = new();
+
+    [JsonIgnore]
+    public string DisplayDifficultyName =>
+        string.IsNullOrWhiteSpace(DifficultyName) ? Difficulty.ToString() : DifficultyName;
 
     /// <summary>
     /// Returns the latest timing point at or before <paramref name="timeMs"/>, the earliest timing point if
@@ -140,6 +148,8 @@ public sealed class BeatmapSetMetadata
     public double PreviewTimeMs { get; set; }
     public float[] WaveformPeaks { get; set; } = Array.Empty<float>();
     public bool HasCoverArt { get; set; }
+    public bool IsImportedOsu { get; set; }
+    public int GeneratorVersion { get; set; } = 1;
 }
 
 public sealed class PlayScoreRecord

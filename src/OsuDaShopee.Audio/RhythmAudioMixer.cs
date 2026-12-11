@@ -226,17 +226,17 @@ public sealed class RhythmAudioMixer : ISampleProvider
 
     public void TriggerHitFlags(HitSoundFlags flags, float gain = 1.0f)
     {
-        if (flags == HitSoundFlags.None || (flags & HitSoundFlags.Normal) != 0)
-            TriggerHitsound(SoundEffectId.HitNormal, gain);
+        // Always fire HitNormal cleanly as the core hit feedback; keep secondary layers tasteful so they enhance rather than mask HitNormal.
+        TriggerHitsound(SoundEffectId.HitNormal, gain);
 
         if ((flags & HitSoundFlags.Whistle) != 0)
-            TriggerHitsound(SoundEffectId.HitWhistle, gain);
+            TriggerHitsound(SoundEffectId.HitWhistle, gain * 0.42f);
 
         if ((flags & HitSoundFlags.Finish) != 0)
-            TriggerHitsound(SoundEffectId.HitFinish, gain);
+            TriggerHitsound(SoundEffectId.HitFinish, gain * 0.55f);
 
         if ((flags & HitSoundFlags.Clap) != 0)
-            TriggerHitsound(SoundEffectId.HitClap, gain);
+            TriggerHitsound(SoundEffectId.HitClap, gain * 0.48f);
     }
 
     public int Read(float[] buffer, int offset, int count)

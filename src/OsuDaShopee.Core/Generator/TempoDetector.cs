@@ -16,10 +16,12 @@ public sealed class TempoDetector
     private const double MinBpmCandidate = 70.0;
     private const double MaxBpmCandidate = 200.0;
     private const double CoarseBpmStep = 0.25;
-    private const double FineBpmRange = 1.0;
+    private const double FineBpmRange = 2.0;
     private const double FineBpmStep = 0.02;
+    private const double UltraFineBpmRange = 0.08;
+    private const double UltraFineBpmStep = 0.002;
     private const double PriorCenterBpm = 128.0;
-    private const double PriorSigma = 0.35;
+    private const double PriorSigma = 0.44;
     private const double FallbackBpm = 120.0;
     private const double FallbackBeatLengthMs = 500.0;
     private const float MinNoveltyThreshold = 1e-5f;
@@ -70,8 +72,9 @@ public sealed class TempoDetector
         if (allPeaks.Count < 3)
             return CreateFallbackResult(durationMs);
 
-        // Global tempo estimation + sub-0.01 BPM refinement
+        // Global tempo estimation + harmonic ratio check (fixes 3:2 subharmonic errors) + sub-0.01 BPM refinement
         double globalCoarseBpm = EstimateCoarseBpm(smoothNovelty, 0, frameCount, frameDurationMs);
+        globalCoarseBpm = ResolveHarmonicRatio(normNovelty, 0, frameCount, frameDurationMs, globalCoarseBpm);
         double globalBpm = RefineBpm(normNovelty, 0, frameCount, frameDurationMs, globalCoarseBpm);
         double globalPeriodMs = 60000.0 / globalBpm;
         double globalOffsetMs = AlignOffset(normNovelty, 0.0, durationMs, globalPeriodMs, frameDurationMs);
@@ -241,6 +244,8 @@ public sealed class TempoDetector
         double bestBpm = FallbackBpm;
         double bestScore = double.NegativeInfinity;
 
+        double[] harmonicWeights = [1.0, 0.85, 0.45, 0.70]; // Bar-aware weights (2-beat half-bar & 4-beat bar lock syncopated grooves)
+
         for (double bpm = MinBpmCandidate; bpm <= MaxBpmCandidate + 1e-9; bpm += CoarseBpmStep)
         {
             double periodFrames = (60000.0 / bpm) / frameDurationMs;
@@ -253,7 +258,7 @@ public sealed class TempoDetector
                 if (lag > maxLag)
                     break;
 
-                double w = 1.0 / (1 << (m - 1)); // 1.0, 0.5, 0.25, 0.125
+                double w = harmonicWeights[m - 1];
                 comb += w * LerpArray(acf, lag);
                 weightSum += w;
             }
@@ -276,21 +281,181 @@ public sealed class TempoDetector
         return bestScore > 0.0 ? bestBpm : FallbackBpm;
     }
 
+    private static double ResolveHarmonicRatio(
+        float[] normNovelty,
+        int startFrame,
+        int endFrame,
+        double frameDurationMs,
+        double coarseBpm,
+        double? referenceBpm = null)
+    {
+        // Extract strong musical transients to verify whether a 3:2, 2:3, 2:1, or 1:2 harmonic alias
+        // (e.g. 123 BPM or 92 BPM vs true 185 BPM) actually matches the real inter-onset intervals and 1/1 + 1/2 beat grid.
+        List<OnsetPeak> strongPeaks = ExtractOnsetPeaks(
+            normNovelty,
+            startFrame,
+            endFrame,
+            frameDurationMs,
+            minSpacingMs: 115.0,
+            minRelativeHeight: 0.16f);
+
+        if (strongPeaks.Count < 8)
+            return coarseBpm;
+
+        // Collect adjacent IOIs among the strongest peaks (sorted chronologically)
+        var chrono = new List<OnsetPeak>(strongPeaks);
+        chrono.Sort(static (a, b) => a.TimeMs.CompareTo(b.TimeMs));
+
+        double ScoreCandidate(double bpm)
+        {
+            double period = 60000.0 / bpm;
+            // Measure direct IOI support (adjacent strong peaks spaced at 1.0x or 0.5x period)
+            double ioiScore = 0.0;
+            double ioiWeight = 0.0;
+            for (int i = 1; i < chrono.Count; i++)
+            {
+                double dt = chrono[i].TimeMs - chrono[i - 1].TimeMs;
+                if (dt < 100.0 || dt > 1200.0)
+                    continue;
+
+                double w = 0.5 * (chrono[i].Strength + chrono[i - 1].Strength);
+                double err1 = System.Math.Abs(dt - period);
+                double errHalf = System.Math.Abs(dt - period * 0.5);
+                double err15 = System.Math.Abs(dt - period * 1.5);
+                double err075 = System.Math.Abs(dt - period * 0.75);
+
+                double match = 0.0;
+                if (err1 <= 24.0) match = 1.0 * System.Math.Exp(-(err1 * err1) / (2.0 * 14.0 * 14.0));
+                else if (errHalf <= 18.0) match = 0.80 * System.Math.Exp(-(errHalf * errHalf) / (2.0 * 12.0 * 12.0));
+                else if (err15 <= 22.0) match = 0.45 * System.Math.Exp(-(err15 * err15) / (2.0 * 14.0 * 14.0));
+                else if (err075 <= 18.0) match = 0.45 * System.Math.Exp(-(err075 * err075) / (2.0 * 12.0 * 12.0));
+
+                ioiScore += w * match;
+                ioiWeight += w;
+            }
+
+            double ioiRatio = ioiWeight > 1e-6 ? ioiScore / ioiWeight : 0.0;
+
+            // Measure best 1/1 + 1/2 beat-grid coverage using quarter-harmonic phase estimate
+            double phase = EstimateSubdivisionPhase(chrono, period);
+            double gridScore = 0.0;
+            double totalW = 0.0;
+            foreach (OnsetPeak p in chrono)
+            {
+                double halfStep = period * 0.5;
+                double kHalf = System.Math.Round((p.TimeMs - phase) / halfStep);
+                double err = p.TimeMs - (phase + kHalf * halfStep);
+                bool onBeat = (((int)System.Math.Round(kHalf)) & 1) == 0;
+                double hit = System.Math.Exp(-(err * err) / (2.0 * 16.0 * 16.0)) * (onBeat ? 1.0 : 0.85);
+                gridScore += p.Strength * hit;
+                totalW += p.Strength;
+            }
+            double gridRatio = totalW > 1e-6 ? gridScore / totalW : 0.0;
+
+            return 0.55 * ioiRatio + 0.45 * gridRatio;
+        }
+
+        double baseScore = ScoreCandidate(coarseBpm);
+        double bestBpm = coarseBpm;
+        double bestScore = baseScore;
+
+        // Check 3:2, 2:3, 2:1, and 1:2 harmonic aliases (fixes 123 vs 185 BPM and 92 vs 185 BPM).
+        (double Ratio, double RequiredGain)[] ratios =
+        [
+            (1.5, 1.15),
+            (2.0 / 3.0, 1.15),
+            (2.0, 1.18),
+            (0.5, 1.18)
+        ];
+
+        foreach ((double ratio, double requiredGain) in ratios)
+        {
+            double cand = coarseBpm * ratio;
+            if (cand < MinBpmCandidate || cand > MaxBpmCandidate)
+                continue;
+
+            double score = ScoreCandidate(cand);
+            if (score > bestScore && score >= baseScore * requiredGain)
+            {
+                bestScore = score;
+                bestBpm = cand;
+            }
+        }
+
+        // For local window scans: if bestBpm is a harmonic alias (0.5x, 2/3x, 1.5x, 2x) of the global BPM,
+        // keep the global harmonic family whenever it explains the window at least 92% as well,
+        // preventing phantom mid-song tempo splits on steady fast tracks.
+        if (referenceBpm.HasValue && referenceBpm.Value >= MinBpmCandidate && referenceBpm.Value <= MaxBpmCandidate)
+        {
+            double refBpm = referenceBpm.Value;
+            double ratioToRef = bestBpm / refBpm;
+            bool isHarmonicAlias =
+                System.Math.Abs(ratioToRef - 0.5) <= 0.035 ||
+                System.Math.Abs(ratioToRef - (2.0 / 3.0)) <= 0.035 ||
+                System.Math.Abs(ratioToRef - 1.5) <= 0.05 ||
+                System.Math.Abs(ratioToRef - 2.0) <= 0.06;
+
+            if (isHarmonicAlias)
+            {
+                double refScore = ScoreCandidate(refBpm);
+                if (refScore >= bestScore * 0.92)
+                {
+                    bestBpm = refBpm;
+                }
+            }
+        }
+
+        return bestBpm;
+    }
+
+    private static double EstimateSubdivisionPhase(List<OnsetPeak> peaks, double period)
+    {
+        // 4th harmonic aligns 1/1, 1/2, AND 1/4 (3/4 funk syncopation!) constructively without phase cancellation!
+        double qPeriod = period * 0.25;
+        double sumCos4 = 0.0;
+        double sumSin4 = 0.0;
+        foreach (OnsetPeak peak in peaks)
+        {
+            double angle = 2.0 * System.Math.PI * peak.TimeMs / qPeriod;
+            sumCos4 += peak.Strength * System.Math.Cos(angle);
+            sumSin4 += peak.Strength * System.Math.Sin(angle);
+        }
+
+        double qPhase = WrapPhase(System.Math.Atan2(sumSin4, sumCos4) * qPeriod / (2.0 * System.Math.PI), qPeriod);
+
+        // Pick which of the 4 quarter-beat offsets aligns best with strong 1/1 downbeats & 1/2 backbeats
+        double bestPhase = qPhase;
+        double bestScore = double.NegativeInfinity;
+        for (int m = 0; m < 4; m++)
+        {
+            double candPhase = WrapPhase(qPhase + m * qPeriod, period);
+            double s = ScoreSubdivisionAlignmentOnPeaks(peaks, candPhase, period, sigmaMs: 13.0);
+            if (s > bestScore)
+            {
+                bestScore = s;
+                bestPhase = candPhase;
+            }
+        }
+
+        return bestPhase;
+    }
+
     private static double RefineBpm(float[] normNovelty, int startFrame, int endFrame, double frameDurationMs, double coarseBpm)
     {
         double coarsePeriodMs = 60000.0 / coarseBpm;
+        // Include 1/2 and 3/4 syncopated strong peaks so syncopated genres (Funk, Pop, DnB) reinforce the true period.
         List<OnsetPeak> peaks = ExtractOnsetPeaks(
             normNovelty,
             startFrame,
             endFrame,
             frameDurationMs,
-            minSpacingMs: 0.55 * coarsePeriodMs,
-            minRelativeHeight: 0.12f);
+            minSpacingMs: System.Math.Max(95.0, 0.22 * coarsePeriodMs),
+            minRelativeHeight: 0.14f);
 
         if (peaks.Count < 4)
             return coarseBpm;
 
-        // 1. Fine grid search (+/- 1.0 BPM in 0.02 BPM steps) via circular phase lock
+        // 1. Coarse-to-fine grid search (+/- 2.0 BPM @ 0.02 BPM) using syncopation-safe multi-subdivision phase lock
         double minSearch = System.Math.Max(MinBpmCandidate, coarseBpm - FineBpmRange);
         double maxSearch = System.Math.Min(MaxBpmCandidate, coarseBpm + FineBpmRange);
 
@@ -301,18 +466,8 @@ public sealed class TempoDetector
         for (double bpm = minSearch; bpm <= maxSearch + 1e-9; bpm += FineBpmStep)
         {
             double period = 60000.0 / bpm;
-            double sumCos = 0.0;
-            double sumSin = 0.0;
-
-            foreach (OnsetPeak peak in peaks)
-            {
-                double angle = 2.0 * System.Math.PI * peak.TimeMs / period;
-                sumCos += peak.Strength * System.Math.Cos(angle);
-                sumSin += peak.Strength * System.Math.Sin(angle);
-            }
-
-            double phase = WrapPhase(System.Math.Atan2(sumSin, sumCos) * period / (2.0 * System.Math.PI), period);
-            double score = ScorePhaseAlignmentOnPeaks(peaks, phase, period, sigmaMs: 14.0);
+            double phase = EstimateSubdivisionPhase(peaks, period);
+            double score = ScoreSubdivisionAlignmentOnPeaks(peaks, phase, period, sigmaMs: 12.0);
 
             if (score > bestFineScore)
             {
@@ -322,71 +477,94 @@ public sealed class TempoDetector
             }
         }
 
-        // 2. Phase-slope weighted linear regression on matched strong peaks (2 passes)
+        // 2. Ultra-fine full-song lock (+/- 0.08 BPM @ 0.002 BPM) eliminates cumulative drift over 2-4 minute songs!
+        double ultraMin = System.Math.Max(MinBpmCandidate, bestFineBpm - UltraFineBpmRange);
+        double ultraMax = System.Math.Min(MaxBpmCandidate, bestFineBpm + UltraFineBpmRange);
+        for (double bpm = ultraMin; bpm <= ultraMax + 1e-9; bpm += UltraFineBpmStep)
+        {
+            double period = 60000.0 / bpm;
+            double phase = EstimateSubdivisionPhase(peaks, period);
+            double score = ScoreSubdivisionAlignmentOnPeaks(peaks, phase, period, sigmaMs: 10.0);
+
+            if (score > bestFineScore)
+            {
+                bestFineScore = score;
+                bestFineBpm = bpm;
+                bestFinePhase = phase;
+            }
+        }
+
+        // 3. Quarter-grid weighted linear phase-slope regression on matched strong peaks (2 passes)
         double regPeriod = 60000.0 / bestFineBpm;
         double regPhase = bestFinePhase;
 
         for (int iter = 0; iter < 2; iter++)
         {
-            double toleranceMs = System.Math.Min(35.0, 0.18 * regPeriod);
+            double qPeriod = regPeriod * 0.25;
+            double toleranceMs = System.Math.Min(22.0, 0.22 * qPeriod);
             double sumW = 0.0;
-            double sumWk = 0.0;
+            double sumWq = 0.0;
             double sumWt = 0.0;
-            int minK = int.MaxValue;
-            int maxK = int.MinValue;
+            long minQ = long.MaxValue;
+            long maxQ = long.MinValue;
             int inlierCount = 0;
 
             foreach (OnsetPeak peak in peaks)
             {
-                double kReal = (peak.TimeMs - regPhase) / regPeriod;
-                int k = (int)System.Math.Round(kReal);
-                double err = (peak.TimeMs - regPhase) - k * regPeriod;
+                double qReal = (peak.TimeMs - regPhase) / qPeriod;
+                long q = (long)System.Math.Round(qReal);
+                double err = (peak.TimeMs - regPhase) - q * qPeriod;
                 if (System.Math.Abs(err) <= toleranceMs)
                 {
-                    double w = peak.Strength;
+                    int mod = (int)((q % 4 + 4) % 4);
+                    double subW = mod == 0 ? 1.0 : (mod == 2 ? 0.85 : 0.65);
+                    double w = peak.Strength * subW;
                     sumW += w;
-                    sumWk += w * k;
+                    sumWq += w * q;
                     sumWt += w * peak.TimeMs;
-                    if (k < minK) minK = k;
-                    if (k > maxK) maxK = k;
+                    if (q < minQ) minQ = q;
+                    if (q > maxQ) maxQ = q;
                     inlierCount++;
                 }
             }
 
-            if (inlierCount < 4 || maxK - minK < 2 || sumW <= 1e-9)
+            if (inlierCount < 4 || maxQ - minQ < 8 || sumW <= 1e-9)
                 break;
 
-            double meanK = sumWk / sumW;
+            double meanQ = sumWq / sumW;
             double meanT = sumWt / sumW;
             double num = 0.0;
             double den = 0.0;
 
             foreach (OnsetPeak peak in peaks)
             {
-                double kReal = (peak.TimeMs - regPhase) / regPeriod;
-                int k = (int)System.Math.Round(kReal);
-                double err = (peak.TimeMs - regPhase) - k * regPeriod;
+                double qReal = (peak.TimeMs - regPhase) / qPeriod;
+                long q = (long)System.Math.Round(qReal);
+                double err = (peak.TimeMs - regPhase) - q * qPeriod;
                 if (System.Math.Abs(err) <= toleranceMs)
                 {
-                    double dk = k - meanK;
+                    int mod = (int)((q % 4 + 4) % 4);
+                    double subW = mod == 0 ? 1.0 : (mod == 2 ? 0.85 : 0.65);
+                    double w = peak.Strength * subW;
+                    double dq = q - meanQ;
                     double dt = peak.TimeMs - meanT;
-                    num += peak.Strength * dk * dt;
-                    den += peak.Strength * dk * dk;
+                    num += w * dq * dt;
+                    den += w * dq * dq;
                 }
             }
 
             if (den <= 1e-9 || num <= 1e-9)
                 break;
 
-            double slopePeriod = num / den;
+            double slopePeriod = (num / den) * 4.0;
             double candidateBpm = 60000.0 / slopePeriod;
             if (double.IsFinite(candidateBpm)
                 && candidateBpm >= MinBpmCandidate
                 && candidateBpm <= MaxBpmCandidate
-                && System.Math.Abs(candidateBpm - coarseBpm) <= 1.5)
+                && System.Math.Abs(candidateBpm - bestFineBpm) <= 0.35)
             {
                 regPeriod = slopePeriod;
-                regPhase = WrapPhase(meanT - slopePeriod * meanK, regPeriod);
+                regPhase = WrapPhase(meanT - (slopePeriod * 0.25) * meanQ, regPeriod);
             }
         }
 
@@ -394,15 +572,18 @@ public sealed class TempoDetector
         return double.IsFinite(refinedBpm) ? System.Math.Clamp(refinedBpm, MinBpmCandidate, MaxBpmCandidate) : bestFineBpm;
     }
 
-    private static double ScorePhaseAlignmentOnPeaks(List<OnsetPeak> peaks, double phase, double period, double sigmaMs)
+    private static double ScoreSubdivisionAlignmentOnPeaks(List<OnsetPeak> peaks, double phase, double period, double sigmaMs)
     {
         double invTwoSigma2 = 0.5 / (sigmaMs * sigmaMs);
+        double qPeriod = period * 0.25;
         double total = 0.0;
         foreach (OnsetPeak peak in peaks)
         {
-            double k = System.Math.Round((peak.TimeMs - phase) / period);
-            double err = peak.TimeMs - (phase + k * period);
-            total += peak.Strength * System.Math.Exp(-(err * err) * invTwoSigma2);
+            long q = (long)System.Math.Round((peak.TimeMs - phase) / qPeriod);
+            double err = peak.TimeMs - (phase + q * qPeriod);
+            int mod = (int)((q % 4 + 4) % 4);
+            double weight = mod == 0 ? 1.0 : (mod == 2 ? 0.78 : 0.48);
+            total += peak.Strength * weight * System.Math.Exp(-(err * err) * invTwoSigma2);
         }
         return total;
     }
@@ -499,9 +680,17 @@ public sealed class TempoDetector
 
             List<OnsetPeak> winPeaks = ExtractOnsetPeaks(normNovelty, startFrame, endFrame, frameDurationMs, 100.0, 0.12f);
             bool active = maxWin >= 0.12f && winPeaks.Count >= 4;
-            double bpm = active
-                ? RefineBpm(normNovelty, startFrame, endFrame, frameDurationMs, EstimateCoarseBpm(smoothNovelty, startFrame, endFrame, frameDurationMs))
-                : lastActiveBpm;
+            double bpm;
+            if (active)
+            {
+                double winCoarse = EstimateCoarseBpm(smoothNovelty, startFrame, endFrame, frameDurationMs);
+                winCoarse = ResolveHarmonicRatio(normNovelty, startFrame, endFrame, frameDurationMs, winCoarse, referenceBpm: fallbackBpm);
+                bpm = RefineBpm(normNovelty, startFrame, endFrame, frameDurationMs, winCoarse);
+            }
+            else
+            {
+                bpm = lastActiveBpm;
+            }
 
             if (active)
             {
@@ -777,6 +966,7 @@ public sealed class TempoDetector
             int endFrame = System.Math.Clamp((int)System.Math.Round(seg.EndMs / frameDurationMs), startFrame + 1, frameCount);
 
             double coarseBpm = EstimateCoarseBpm(smoothNovelty, startFrame, endFrame, frameDurationMs);
+            coarseBpm = ResolveHarmonicRatio(normNovelty, startFrame, endFrame, frameDurationMs, coarseBpm, referenceBpm: seg.Bpm);
             double refinedBpm = RefineBpm(normNovelty, startFrame, endFrame, frameDurationMs, coarseBpm);
             double periodMs = 60000.0 / refinedBpm;
 
@@ -808,18 +998,18 @@ public sealed class TempoDetector
         double beatPeriodMs,
         double frameDurationMs)
     {
-        double bestOffset = 0.0;
-        double bestScore = double.NegativeInfinity;
-
-        for (double offset = 0.0; offset < beatPeriodMs; offset += OffsetStepMs)
+        double ScoreOffset(double offset)
         {
-            double kStart = System.Math.Ceiling((segStartMs - offset) / beatPeriodMs);
-            double tStart = offset + System.Math.Max(0.0, kStart) * beatPeriodMs;
+            double wrapped = WrapPhase(offset, beatPeriodMs);
+            double kStart = System.Math.Ceiling((segStartMs - wrapped) / beatPeriodMs);
+            double tStart = wrapped + System.Math.Max(0.0, kStart) * beatPeriodMs;
 
             double sumMain = 0.0;
             int countMain = 0;
             double sumHalf = 0.0;
             int countHalf = 0;
+            double sumQuarter = 0.0;
+            int countQuarter = 0;
 
             for (double t = tStart; t < segEndMs; t += beatPeriodMs)
             {
@@ -832,16 +1022,53 @@ public sealed class TempoDetector
                     sumHalf += LerpNoveltyAtMs(novelty, tHalf, frameDurationMs);
                     countHalf++;
                 }
+
+                double tQ1 = t + 0.25 * beatPeriodMs;
+                if (tQ1 < segEndMs)
+                {
+                    sumQuarter += LerpNoveltyAtMs(novelty, tQ1, frameDurationMs);
+                    countQuarter++;
+                }
+
+                double tQ3 = t + 0.75 * beatPeriodMs;
+                if (tQ3 < segEndMs)
+                {
+                    sumQuarter += LerpNoveltyAtMs(novelty, tQ3, frameDurationMs);
+                    countQuarter++;
+                }
             }
 
             if (countMain == 0)
-                continue;
+                return double.NegativeInfinity;
 
-            double score = (sumMain / countMain) + (countHalf > 0 ? 0.45 * (sumHalf / countHalf) : 0.0);
+            return (sumMain / countMain)
+                + (countHalf > 0 ? 0.45 * (sumHalf / countHalf) : 0.0)
+                + (countQuarter > 0 ? 0.22 * (sumQuarter / countQuarter) : 0.0);
+        }
+
+        double bestOffset = 0.0;
+        double bestScore = double.NegativeInfinity;
+
+        for (double offset = 0.0; offset < beatPeriodMs; offset += OffsetStepMs)
+        {
+            double score = ScoreOffset(offset);
             if (score > bestScore)
             {
                 bestScore = score;
                 bestOffset = offset;
+            }
+        }
+
+        // Sub-millisecond fine offset sweep (+/- 2.5ms @ 0.25ms)
+        double coarseBest = bestOffset;
+        for (double d = -2.5; d <= 2.5 + 1e-9; d += 0.25)
+        {
+            double cand = WrapPhase(coarseBest + d, beatPeriodMs);
+            double score = ScoreOffset(cand);
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestOffset = cand;
             }
         }
 

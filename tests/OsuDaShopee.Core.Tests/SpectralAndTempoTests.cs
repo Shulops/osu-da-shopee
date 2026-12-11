@@ -568,6 +568,116 @@ public class SpectralAndTempoTests
         }
     }
 
+    [Fact]
+    public void TempoDetector_Fast185Bpm60sTrack_ResolvesTrueTempoWithoutSubharmonicSplit()
+    {
+        const double targetBpm = 184.6;
+        const double beatMs = 60000.0 / targetBpm;
+        const double offsetMs = 364.0;
+        const int durationSec = 60;
+
+        float[] samples = new float[SampleRate * durationSec];
+        var rng = new Random(77);
+
+        for (int beat = 0; offsetMs + beat * beatMs < durationSec * 1000.0 - 400.0; beat++)
+        {
+            double t = offsetMs + beat * beatMs;
+            if (beat % 2 == 0)
+                AddSynthKick(samples, SampleRate, t, 0.95f);
+            else
+                AddSynthSnare(samples, SampleRate, t, 0.85f, rng);
+
+            AddSynthSnare(samples, SampleRate, t + 0.5 * beatMs, 0.35f, rng);
+        }
+
+        var analyzer = new SpectralAnalyzer();
+        SpectralFeatures features = analyzer.Analyze(samples, SampleRate);
+
+        var detector = new TempoDetector();
+        TempoAnalysisResult result = detector.Detect(features);
+
+        Assert.Single(result.TimingPoints);
+        Assert.True(System.Math.Abs(result.PrimaryBpm - targetBpm) < 0.5,
+            $"Expected PrimaryBpm near {targetBpm:F2} (not 123 BPM subharmonic), got {result.PrimaryBpm:F4}");
+    }
+
+    [Fact]
+    public void TempoDetector_BrazilianFunk332Groove_LocksTempoAndCapturesSyncopations()
+    {
+        const double targetBpm = 129.2;
+        const double beatMs = 60000.0 / targetBpm;
+        const double offsetMs = 240.0;
+        const int durationSec = 60;
+
+        float[] samples = new float[SampleRate * durationSec];
+        for (int bar = 0; offsetMs + bar * 4.0 * beatMs < durationSec * 1000.0 - 500.0; bar++)
+        {
+            double barStart = offsetMs + bar * 4.0 * beatMs;
+            for (int half = 0; half < 2; half++)
+            {
+                double b = barStart + half * 2.0 * beatMs;
+                AddSynthKick(samples, SampleRate, b, 1.0f);
+                AddSynthKick(samples, SampleRate, b + 0.75 * beatMs, 0.90f);
+                AddSynthKick(samples, SampleRate, b + 1.50 * beatMs, 0.92f);
+            }
+        }
+
+        var pipeline = new BeatmapGeneratorPipeline();
+        BeatmapGenerationResult gen = pipeline.GenerateFromMonoPcm(samples, SampleRate, seed: 42);
+
+        Assert.Single(gen.Tempo.TimingPoints);
+        Assert.True(System.Math.Abs(gen.Tempo.PrimaryBpm - targetBpm) < 0.15,
+            $"Expected PrimaryBpm near {targetBpm:F2}, got {gen.Tempo.PrimaryBpm:F4}");
+
+        // Verify drift stays < 12ms across the full 60-second groove
+        var tp = gen.Tempo.TimingPoints[0];
+        double qStep = tp.BeatLengthMs * 0.25;
+        double checkEnd = offsetMs + 110.0 * beatMs;
+        double kEnd = System.Math.Round((checkEnd - tp.StartTimeMs) / qStep);
+        double endErr = System.Math.Abs((tp.StartTimeMs + kEnd * qStep) - checkEnd);
+        Assert.True(endErr < 12.0, $"Expected < 12ms end-of-track error, got {endErr:F2}ms");
+
+        // Verify Normal difficulty captures the signature 3/4-beat Brazilian Funk syncopations
+        var normalObjs = gen.Beatmaps[OsuDaShopee.Core.Beatmaps.DifficultyPreset.Normal].Objects;
+        int sync34Count = normalObjs.Count(o =>
+        {
+            double q = System.Math.Round((o.StartTimeMs - offsetMs) / (beatMs * 0.25));
+            int mod = ((int)q % 4 + 4) % 4;
+            return mod == 3 && System.Math.Abs(o.StartTimeMs - (offsetMs + q * beatMs * 0.25)) < 25.0;
+        });
+        Assert.True(sync34Count >= 40, $"Expected Normal to capture >= 40 3/4-beat Funk syncopations, got {sync34Count}");
+    }
+
+    private static void AddSynthKick(float[] buf, int sr, double timeMs, float amp)
+    {
+        int startIdx = (int)System.Math.Round(timeMs * sr / 1000.0);
+        int len = (int)(0.13 * sr);
+        for (int i = 0; i < len && startIdx + i < buf.Length; i++)
+        {
+            if (startIdx + i < 0) continue;
+            double t = (double)i / sr;
+            double freq = 52.0 + 130.0 * System.Math.Exp(-t * 38.0);
+            double env = System.Math.Exp(-t * 24.0) * (1.0 - System.Math.Exp(-t * 900.0));
+            double click = i < 60 ? 0.45 * System.Math.Exp(-i / 18.0) * System.Math.Sin(2.0 * System.Math.PI * 1600.0 * t) : 0.0;
+            buf[startIdx + i] += amp * (float)(env * System.Math.Sin(2.0 * System.Math.PI * freq * t) + click);
+        }
+    }
+
+    private static void AddSynthSnare(float[] buf, int sr, double timeMs, float amp, Random rng)
+    {
+        int startIdx = (int)System.Math.Round(timeMs * sr / 1000.0);
+        int len = (int)(0.10 * sr);
+        for (int i = 0; i < len && startIdx + i < buf.Length; i++)
+        {
+            if (startIdx + i < 0) continue;
+            double t = (double)i / sr;
+            double env = System.Math.Exp(-t * 32.0) * (1.0 - System.Math.Exp(-t * 1100.0));
+            double body = 0.5 * System.Math.Sin(2.0 * System.Math.PI * 210.0 * t);
+            double noise = (rng.NextDouble() * 2.0 - 1.0) * 0.8;
+            buf[startIdx + i] += amp * (float)(env * (body + noise));
+        }
+    }
+
     private static float MaxAround(float[] values, int center, int radius)
     {
         int start = System.Math.Max(0, center - radius);

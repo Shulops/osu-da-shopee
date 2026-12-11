@@ -140,7 +140,7 @@ public sealed class ShaderLibrary : IDisposable
         void main()
         {
             float dist = length(fragTexCoord);
-            float aa = max(fwidth(dist), 0.015);
+            float aa = max(fwidth(dist), 0.008);
             if (dist > 1.0)
                 discard;
 

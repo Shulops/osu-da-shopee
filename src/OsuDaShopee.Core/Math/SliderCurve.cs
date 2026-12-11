@@ -42,6 +42,7 @@ public sealed class SliderCurve
             SliderCurveType.Linear => BuildLinearRaw(controlPoints),
             SliderCurveType.Bezier => BuildBezierRaw(controlPoints),
             SliderCurveType.CatmullRom => BuildCatmullRaw(controlPoints),
+            SliderCurveType.PerfectCircle => BuildPerfectCircleRaw(controlPoints, pixelLength),
             _ => BuildLinearRaw(controlPoints)
         };
 
@@ -286,6 +287,68 @@ public sealed class SliderCurve
 
                 raw.Add(pt);
             }
+        }
+
+        return raw;
+    }
+
+    private static List<Vector2> BuildPerfectCircleRaw(IReadOnlyList<Vector2> controlPoints, double pixelLength)
+    {
+        if (controlPoints.Count != 3)
+            return BuildBezierRaw(controlPoints);
+
+        Vector2 a = Sanitize(controlPoints[0]);
+        Vector2 b = Sanitize(controlPoints[1]);
+        Vector2 c = Sanitize(controlPoints[2]);
+
+        double aSq = Vector2.DistanceSquared(b, c);
+        double bSq = Vector2.DistanceSquared(a, c);
+        double cSq = Vector2.DistanceSquared(a, b);
+        if (aSq < 1e-4 || bSq < 1e-4 || cSq < 1e-4)
+            return BuildBezierRaw(controlPoints);
+
+        double s = aSq * (bSq + cSq - aSq);
+        double t = bSq * (aSq + cSq - bSq);
+        double u = cSq * (aSq + bSq - cSq);
+        double sum = s + t + u;
+        if (System.Math.Abs(sum) < 1e-3)
+            return BuildBezierRaw(controlPoints); // Collinear fallback
+
+        Vector2 center = new(
+            (float)((s * a.X + t * b.X + u * c.X) / sum),
+            (float)((s * a.Y + t * b.Y + u * c.Y) / sum));
+
+        double radius = Vector2.Distance(center, a);
+        if (!double.IsFinite(radius) || radius < 1.0 || radius > 100000.0)
+            return BuildBezierRaw(controlPoints);
+
+        double startAngle = System.Math.Atan2(a.Y - center.Y, a.X - center.X);
+        double midAngle = System.Math.Atan2(b.Y - center.Y, b.X - center.X);
+        double endAngle = System.Math.Atan2(c.Y - center.Y, c.X - center.X);
+
+        // Determine orientation from A -> B -> C (cross product)
+        double cross = (b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X);
+        double direction = cross >= 0.0 ? 1.0 : -1.0;
+
+        // Compute positive sweep along `direction` from startAngle to endAngle (passing through midAngle)
+        double sweep = (endAngle - startAngle) * direction;
+        while (sweep < 0.0) sweep += 2.0 * System.Math.PI;
+        while (sweep > 2.0 * System.Math.PI) sweep -= 2.0 * System.Math.PI;
+
+        // If pixelLength extends past C (authentic osu! P-slider behavior!), follow circle arc up to pixelLength
+        double requestedAngle = pixelLength / radius;
+        double totalAngle = System.Math.Max(sweep, requestedAngle);
+        totalAngle = System.Math.Min(totalAngle, 2.0 * System.Math.PI * 1.5);
+
+        int steps = System.Math.Clamp((int)System.Math.Ceiling((radius * totalAngle) / 3.0), 12, 256);
+        var raw = new List<Vector2>(steps + 1);
+        for (int i = 0; i <= steps; i++)
+        {
+            double frac = (double)i / steps;
+            double ang = startAngle + direction * totalAngle * frac;
+            raw.Add(new Vector2(
+                (float)(center.X + radius * System.Math.Cos(ang)),
+                (float)(center.Y + radius * System.Math.Sin(ang))));
         }
 
         return raw;

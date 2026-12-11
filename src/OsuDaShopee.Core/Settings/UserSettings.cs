@@ -20,6 +20,13 @@ public enum FpsCapMode
     Uncapped
 }
 
+public enum DisplayMode
+{
+    BorderlessFullscreen,
+    Windowed1080p,
+    Windowed720p
+}
+
 /// <summary>
 /// Persisted user configuration with range clamping and safe fallback defaults.
 /// </summary>
@@ -91,6 +98,7 @@ public sealed class UserSettings
     }
 
     public FpsCapMode FpsCap { get; set; } = FpsCapMode.Fps240;
+    public DisplayMode DisplayMode { get; set; } = DisplayMode.BorderlessFullscreen;
 
     public float CursorSize
     {
@@ -134,6 +142,9 @@ public sealed class UserSettings
 
         if (!Enum.IsDefined(FpsCap))
             FpsCap = FpsCapMode.Fps240;
+
+        if (!Enum.IsDefined(DisplayMode))
+            DisplayMode = DisplayMode.BorderlessFullscreen;
 
         MouseSensitivity = _mouseSensitivity;
         MasterVolume = _masterVolume;

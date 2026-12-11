@@ -546,4 +546,180 @@ public sealed class AudioEngineTests
         double negOffsetMixerMs = (engine.Mixer.MixedMusicFrames * 1000.0) / engine.SampleRate;
         Assert.InRange(negOffsetMixerMs, 539.5, 540.5);
     }
+
+    [Fact]
+    public void ProceduralHitsounds_TrimsLeadingSilenceFromSkinOverride()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"ods-skin-trim-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            string wavPath = Path.Combine(tempDir, "hitnormal.wav");
+            const int sr = 48000;
+            int leadSilenceFrames = (int)(sr * 0.150); // 150ms silence like user MP3 encoder padding
+            int toneFrames = (int)(sr * 0.080);        // 80ms crisp hit
+            int tailSilenceFrames = (int)(sr * 0.120); // 120ms trailing silence
+            var samples = new float[leadSilenceFrames + toneFrames + tailSilenceFrames];
+
+            for (int i = 0; i < toneFrames; i++)
+            {
+                float env = MathF.Exp(-i / (sr * 0.025f));
+                samples[leadSilenceFrames + i] = 0.85f * env * MathF.Sin(2f * MathF.PI * 1000f * i / sr);
+            }
+
+            using (var writer = new WaveFileWriter(wavPath, WaveFormat.CreateIeeeFloatWaveFormat(sr, 1)))
+            {
+                writer.WriteSamples(samples, 0, samples.Length);
+            }
+
+            Dictionary<SoundEffectId, float[]> bank = ProceduralHitsounds.BuildAll(sr, tempDir);
+            float[] hit = bank[SoundEffectId.HitNormal];
+
+            // Leading 150ms silence must be trimmed so audible energy begins within < 5ms (< 240 frames)
+            int frames = hit.Length / 2;
+            Assert.True(frames < sr * 0.15, $"Expected trimmed hitsound < 150ms, got {frames * 1000.0 / sr:F1}ms");
+
+            int firstLoudFrame = -1;
+            for (int f = 0; f < frames; f++)
+            {
+                float a = MathF.Max(MathF.Abs(hit[f * 2]), MathF.Abs(hit[f * 2 + 1]));
+                if (a >= 0.05f)
+                {
+                    firstLoudFrame = f;
+                    break;
+                }
+            }
+
+            Assert.InRange(firstLoudFrame, 0, 240);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void OszImporter_ValidOszArchive_ImportsStandardMapsAudioAndCover()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"ods-osz-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            // Synthesize a 1.5s WAV audio file
+            string wavPath = Path.Combine(tempDir, "audio.wav");
+            const int sr = 44100;
+            var pcm = new float[(int)(sr * 1.5)];
+            for (int i = 0; i < pcm.Length; i++)
+                pcm[i] = 0.35f * MathF.Sin(2f * MathF.PI * 440f * i / sr);
+
+            using (var writer = new WaveFileWriter(wavPath, WaveFormat.CreateIeeeFloatWaveFormat(sr, 1)))
+            {
+                writer.WriteSamples(pcm, 0, pcm.Length);
+            }
+
+            string easyOsu = """
+                osu file format v14
+                [General]
+                AudioFilename: audio.wav
+                Mode: 0
+                [Metadata]
+                Title:Archive Song
+                Artist:Archive Artist
+                Creator:TestMapper
+                Version:Easy
+                [Difficulty]
+                HPDrainRate:4
+                CircleSize:3.5
+                OverallDifficulty:5
+                ApproachRate:5
+                SliderMultiplier:1.4
+                SliderTickRate:1
+                [Events]
+                0,0,"cover.png",0,0
+                [TimingPoints]
+                200,500,4,1,0,100,1,0
+                [HitObjects]
+                128,192,200,5,0
+                384,192,700,1,0
+                """;
+
+            string hardOsu = """
+                osu file format v14
+                [General]
+                AudioFilename: audio.wav
+                Mode: 0
+                [Metadata]
+                Title:Archive Song
+                Artist:Archive Artist
+                Creator:TestMapper
+                Version:Hard
+                [Difficulty]
+                HPDrainRate:6
+                CircleSize:4.5
+                OverallDifficulty:8
+                ApproachRate:9
+                SliderMultiplier:1.8
+                SliderTickRate:2
+                [Events]
+                0,0,"cover.png",0,0
+                [TimingPoints]
+                200,333.33,4,1,0,100,1,0
+                [HitObjects]
+                100,100,200,5,0
+                400,280,450,1,0
+                100,280,700,1,0
+                400,100,950,1,0
+                """;
+
+            string maniaOsu = easyOsu.Replace("Mode: 0", "Mode: 3").Replace("Version:Easy", "Version:4K Mania");
+
+            string oszPath = Path.Combine(tempDir, "test-pack.osz");
+            using (var zip = System.IO.Compression.ZipFile.Open(oszPath, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                void AddText(string name, string text)
+                {
+                    var entry = zip.CreateEntry(name);
+                    using var sw = new StreamWriter(entry.Open());
+                    sw.Write(text);
+                }
+
+                AddText("song - easy.osu", easyOsu);
+                AddText("song - hard.osu", hardOsu);
+                AddText("song - mania.osu", maniaOsu);
+
+                var audioEntry = zip.CreateEntry("audio.wav");
+                using (var fs = File.OpenRead(wavPath))
+                using (var es = audioEntry.Open())
+                    fs.CopyTo(es);
+
+                var coverEntry = zip.CreateEntry("cover.png");
+                using (var es = coverEntry.Open())
+                    es.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+            }
+
+            ImportedOszBundle bundle = OszImporter.Import(oszPath, 48000);
+
+            Assert.Equal("Archive Song", bundle.Metadata.Title);
+            Assert.Equal("Archive Artist", bundle.Metadata.Artist);
+            Assert.True(bundle.Metadata.IsImportedOsu);
+            Assert.Equal(240, bundle.Metadata.WaveformPeaks.Length);
+            Assert.Equal(".wav", bundle.AudioExtension);
+            Assert.NotNull(bundle.CoverArtBytes);
+            Assert.True(bundle.StereoPlayback.Length > 48000);
+
+            // Mania diff filtered out; 2 standard diffs remain sorted by StarRating ascending
+            Assert.Equal(2, bundle.Beatmaps.Count);
+            Assert.True(bundle.Beatmaps[0].StarRating <= bundle.Beatmaps[1].StarRating);
+            Assert.Contains(bundle.Beatmaps, b => b.DisplayDifficultyName == "Easy");
+            Assert.Contains(bundle.Beatmaps, b => b.DisplayDifficultyName == "Hard");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

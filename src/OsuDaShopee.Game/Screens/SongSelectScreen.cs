@@ -20,8 +20,8 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 {
     private const int MaxCachedAudioEntries = 6;
     private const int MaxCachedThumbnails = 32;
-    private const int BlurTargetWidth = 640;
-    private const int BlurTargetHeight = 360;
+    private const int BlurTargetWidth = 1280;
+    private const int BlurTargetHeight = 720;
     private const float ToastDurationSec = 3.8f;
 
     private readonly LibraryStore _store;
@@ -66,6 +66,8 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
     private string _selectedSongId = string.Empty;
     private DifficultyPreset _selectedDifficulty = DifficultyPreset.Normal;
+    private int _selectedBeatmapIndex;
+    private float _osuDiffScrollOffset;
     private bool _pendingLaunchOnDecode;
     private bool _pendingOpenFileDialog;
     private bool _previewStartedForCurrent;
@@ -298,7 +300,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             BlurredBackgroundTexture = bgTex,
             OnCompleted = record =>
             {
-                _store.SaveBestScore(entry, beatmap.Difficulty, record);
+                _store.SaveBestScoreById(entry, beatmap, record);
             },
             OnExitToMenu = () => _screens.TransitionTo(this),
             OnOpenSettings = _openSettings
@@ -372,13 +374,36 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         bool changed = !string.Equals(_selectedSongId, entry.Metadata.SongId, StringComparison.OrdinalIgnoreCase);
         _selectedSongId = entry.Metadata.SongId;
         _pendingLaunchOnDecode = false;
+        if (changed)
+            _osuDiffScrollOffset = 0f;
 
-        if (!entry.Beatmaps.ContainsKey(_selectedDifficulty))
+        IReadOnlyList<Beatmap> maps = entry.GetOrderedBeatmaps();
+        if (entry.Metadata.IsImportedOsu)
         {
-            if (entry.Beatmaps.ContainsKey(DifficultyPreset.Normal))
-                _selectedDifficulty = DifficultyPreset.Normal;
-            else if (entry.Beatmaps.Count > 0)
-                _selectedDifficulty = entry.Beatmaps.Keys.First();
+            if (changed || _selectedBeatmapIndex < 0 || _selectedBeatmapIndex >= maps.Count)
+                _selectedBeatmapIndex = Math.Clamp(maps.Count / 2, 0, Math.Max(0, maps.Count - 1));
+            if (_selectedBeatmapIndex < maps.Count)
+                _selectedDifficulty = maps[_selectedBeatmapIndex].Difficulty;
+        }
+        else
+        {
+            if (!entry.Beatmaps.ContainsKey(_selectedDifficulty))
+            {
+                if (entry.Beatmaps.ContainsKey(DifficultyPreset.Normal))
+                    _selectedDifficulty = DifficultyPreset.Normal;
+                else if (entry.Beatmaps.Count > 0)
+                    _selectedDifficulty = entry.Beatmaps.Keys.First();
+            }
+
+            _selectedBeatmapIndex = 0;
+            for (int i = 0; i < maps.Count; i++)
+            {
+                if (maps[i].Difficulty == _selectedDifficulty)
+                {
+                    _selectedBeatmapIndex = i;
+                    break;
+                }
+            }
         }
 
         if (!string.Equals(_blurredSongId, entry.Metadata.SongId, StringComparison.OrdinalIgnoreCase))
@@ -397,13 +422,22 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
     private Beatmap? ResolveBeatmapForSelectedDifficulty(LibrarySongEntry entry)
     {
+        IReadOnlyList<Beatmap> maps = entry.GetOrderedBeatmaps();
+        if (entry.Metadata.IsImportedOsu)
+        {
+            if (maps.Count == 0)
+                return null;
+            int idx = Math.Clamp(_selectedBeatmapIndex, 0, maps.Count - 1);
+            return maps[idx];
+        }
+
         if (entry.Beatmaps.TryGetValue(_selectedDifficulty, out Beatmap? selected))
             return selected;
 
         if (entry.Beatmaps.TryGetValue(DifficultyPreset.Normal, out Beatmap? normal))
             return normal;
 
-        return entry.Beatmaps.Values.FirstOrDefault();
+        return maps.Count > 0 ? maps[0] : null;
     }
 
     private void StartPreviewForSong(LibrarySongEntry entry)
@@ -597,27 +631,31 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             return;
         }
 
-        string? mp3Path = null;
+        string? importPath = null;
         for (int i = 0; i < dropped.Length; i++)
         {
             string candidate = dropped[i];
-            if (!string.IsNullOrWhiteSpace(candidate) &&
-                string.Equals(Path.GetExtension(candidate), ".mp3", StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrWhiteSpace(candidate))
+                continue;
+            string ext = Path.GetExtension(candidate);
+            if (ext.Equals(".mp3", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".osz", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".osu", StringComparison.OrdinalIgnoreCase))
             {
-                mp3Path = candidate;
+                importPath = candidate;
                 break;
             }
         }
 
-        if (mp3Path is null)
+        if (importPath is null)
         {
             string ext = Path.GetExtension(dropped[0]);
             string extLabel = string.IsNullOrWhiteSpace(ext) ? "desconhecido" : ext;
-            ShowToast($"Arquivo inválido ({extLabel}): arraste um arquivo .mp3.", isError: true);
+            ShowToast($"Arquivo inválido ({extLabel}): arraste um .mp3, .osz ou .osu.", isError: true);
             return;
         }
 
-        StartImportPipeline(mp3Path);
+        DispatchImportByExtension(importPath);
     }
 
     private void OpenImportFileDialog()
@@ -625,17 +663,82 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         if (IsBackgroundJobRunning())
             return;
 
-        string? filePath = NativeFileDialog.OpenMp3FileDialog(title: "Importar Música MP3");
+        string? filePath = NativeFileDialog.OpenMp3FileDialog(title: "Importar Música (.mp3) ou Mapa osu! (.osz / .osu)");
         if (string.IsNullOrWhiteSpace(filePath))
             return;
 
-        if (!string.Equals(Path.GetExtension(filePath), ".mp3", StringComparison.OrdinalIgnoreCase))
+        string ext = Path.GetExtension(filePath);
+        if (!ext.Equals(".mp3", StringComparison.OrdinalIgnoreCase)
+            && !ext.Equals(".osz", StringComparison.OrdinalIgnoreCase)
+            && !ext.Equals(".osu", StringComparison.OrdinalIgnoreCase))
         {
-            ShowToast("Formato inválido: selecione um arquivo .mp3.", isError: true);
+            ShowToast("Formato inválido: selecione um arquivo .mp3, .osz ou .osu.", isError: true);
             return;
         }
 
-        StartImportPipeline(filePath);
+        DispatchImportByExtension(filePath);
+    }
+
+    private void DispatchImportByExtension(string filePath)
+    {
+        string ext = Path.GetExtension(filePath);
+        if (ext.Equals(".osz", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".osu", StringComparison.OrdinalIgnoreCase))
+        {
+            StartImportOszPipeline(filePath);
+        }
+        else
+        {
+            StartImportPipeline(filePath);
+        }
+    }
+
+    private void StartImportOszPipeline(string sourcePath)
+    {
+        if (IsBackgroundJobRunning())
+            return;
+
+        CancelPendingPreviewDecode();
+        _audio.StopPreview();
+
+        var job = new BackgroundJobState
+        {
+            Kind = JobKind.ImportOsz,
+            SourcePath = sourcePath,
+            StageName = "Lendo pacote osu!...",
+            Progress01 = 0.05f
+        };
+
+        lock (_jobLock)
+            _activeJob = job;
+
+        int targetRate = _audio.SampleRate;
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                ImportedOszBundle bundle = OszImporter.Import(
+                    sourcePath,
+                    targetRate,
+                    (stage, prog) => UpdateJobProgress(job, stage, prog));
+
+                lock (_jobLock)
+                {
+                    job.ImportedOsz = bundle;
+                    job.Progress01 = 1f;
+                    job.Completed = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_jobLock)
+                {
+                    job.ErrorMessage = $"Falha ao importar mapa osu!: {TrimErrorMessage(ex.Message)}";
+                    job.Completed = true;
+                }
+            }
+        });
     }
 
     private void StartImportPipeline(string sourceMp3Path)
@@ -677,6 +780,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 decoded.Metadata.MinBpm = generated.Tempo.MinBpm;
                 decoded.Metadata.MaxBpm = generated.Tempo.MaxBpm;
                 decoded.Metadata.PreviewTimeMs = generated.Features.ChorusPreviewTimeMs;
+                decoded.Metadata.GeneratorVersion = BeatmapGeneratorPipeline.CurrentGeneratorVersion;
 
                 UpdateJobProgress(job, "Salvando na Biblioteca...", 0.98f);
 
@@ -712,8 +816,17 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             return;
         }
 
+        if (entry.Metadata.IsImportedOsu)
+        {
+            ShowToast("Mapas importados do osu! mantêm o mapeamento original.", isError: false);
+            return;
+        }
+
         CancelPendingPreviewDecode();
-        _audioCache.TryGetValue(entry.Metadata.SongId, out CachedSongAudio? cached);
+        bool forceReanalyze = entry.Metadata.GeneratorVersion < BeatmapGeneratorPipeline.CurrentGeneratorVersion;
+        CachedSongAudio? cached = null;
+        if (!forceReanalyze)
+            _audioCache.TryGetValue(entry.Metadata.SongId, out cached);
         int targetRate = _audio.SampleRate;
         int newSeed = Random.Shared.Next(1, int.MaxValue);
 
@@ -721,7 +834,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         {
             Kind = JobKind.Regenerate,
             TargetEntry = entry,
-            StageName = cached?.Features is not null ? "Regerando Fluxo..." : "Analisando Áudio...",
+            StageName = cached?.Features is not null ? "Regerando Fluxo..." : "Reanalisando Áudio (DSP v2)...",
             Progress01 = 0.05f
         };
 
@@ -774,6 +887,8 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 lock (_jobLock)
                 {
                     job.RegeneratedBeatmaps = result.Beatmaps;
+                    job.RegeneratedTempo = result.Tempo;
+                    job.RegeneratedPreviewMs = result.Features.ChorusPreviewTimeMs;
                     job.RegenCachedAudio = stereo is not null
                         ? new CachedSongAudio(stereo, rate, monoDsp, result.Features, result.Tempo)
                         : null;
@@ -845,12 +960,53 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 ShowToast($"Erro ao salvar na biblioteca: {TrimErrorMessage(ex.Message)}", isError: true);
             }
         }
+        else if (finished.Kind == JobKind.ImportOsz && finished.ImportedOsz is { } oszBundle)
+        {
+            try
+            {
+                LibrarySongEntry saved = _store.SaveImportedOsz(
+                    oszBundle.AudioBytes,
+                    oszBundle.AudioExtension,
+                    oszBundle.Metadata,
+                    oszBundle.CoverArtBytes,
+                    oszBundle.Beatmaps);
+
+                _failedCoverSongIds.Remove(saved.Metadata.SongId);
+
+                CacheAudio(
+                    saved.Metadata.SongId,
+                    new CachedSongAudio(
+                        oszBundle.StereoPlayback,
+                        oszBundle.PlaybackSampleRate,
+                        null,
+                        null,
+                        null));
+
+                ReloadLibrary(selectDefaultIfNeeded: false);
+                SelectSong(saved, restartPreview: true);
+                _targetScrollOffset = 0f;
+                ShowToast($"Mapa osu! importado: {saved.Metadata.Title} ({oszBundle.Beatmaps.Count} diffs)", isError: false);
+            }
+            catch (Exception ex)
+            {
+                ShowToast($"Erro ao salvar mapa osu!: {TrimErrorMessage(ex.Message)}", isError: true);
+            }
+        }
         else if (finished.Kind == JobKind.Regenerate &&
                  finished.TargetEntry is { } entry &&
                  finished.RegeneratedBeatmaps is { } newMaps)
         {
             try
             {
+                if (finished.RegeneratedTempo is { } newTempo)
+                {
+                    entry.Metadata.MinBpm = newTempo.MinBpm;
+                    entry.Metadata.MaxBpm = newTempo.MaxBpm;
+                }
+                if (finished.RegeneratedPreviewMs is { } newPrevMs)
+                    entry.Metadata.PreviewTimeMs = newPrevMs;
+                entry.Metadata.GeneratorVersion = BeatmapGeneratorPipeline.CurrentGeneratorVersion;
+
                 _store.SaveRegeneratedBeatmaps(entry, newMaps);
                 if (finished.RegenCachedAudio is { } regenAudio)
                     CacheAudio(entry.Metadata.SongId, regenAudio);
@@ -1005,6 +1161,18 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         if (entry is null)
             return;
 
+        IReadOnlyList<Beatmap> maps = entry.GetOrderedBeatmaps();
+        if (maps.Count == 0)
+            return;
+
+        if (entry.Metadata.IsImportedOsu)
+        {
+            _selectedBeatmapIndex = ((_selectedBeatmapIndex + delta) % maps.Count + maps.Count) % maps.Count;
+            _selectedDifficulty = maps[_selectedBeatmapIndex].Difficulty;
+            _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHover);
+            return;
+        }
+
         DifficultyPreset[] order = [DifficultyPreset.Easy, DifficultyPreset.Normal, DifficultyPreset.Hard];
         int idx = Array.IndexOf(order, _selectedDifficulty);
         if (idx < 0)
@@ -1117,7 +1285,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 UiTheme.WithAlpha(theme.PrimaryAccent, theme.IsLightMode ? 0.08f : 0.11f));
             Raylib.DrawRectangleRoundedLinesEx(layout.DropHintBadge, badgeRound, 8, 1.1f, badgeBorder);
 
-            string hintLabel = layout.DropHintBadge.Width > 175f ? "Arraste qualquer .mp3 aqui" : "Arraste .mp3";
+            string hintLabel = layout.DropHintBadge.Width > 175f ? "Arraste .mp3 ou .osz aqui" : "Arraste .mp3/.osz";
             _fonts.DrawTextCentered(
                 hintLabel,
                 new Vector2(layout.DropHintBadge.X + layout.DropHintBadge.Width * 0.5f, layout.DropHintBadge.Y + layout.DropHintBadge.Height * 0.5f),
@@ -1129,7 +1297,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         // Import MP3 button (defer Win32 file dialog to Update outside BeginDrawing/EndDrawing)
         if (UiPrimitives.DrawButton(
                 layout.ImportButton,
-                "+ Importar MP3",
+                "+ MP3 / .osz",
                 _fonts,
                 theme,
                 isPrimary: false,
@@ -1486,26 +1654,90 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             }
         }
 
-        // 3. 3 Difficulty Cards (EASY / NORMAL / HARD)
+        // 3. Difficulty Cards (3 procedural cards OR 1..N authentic osu! difficulty cards)
         float diffY = waveRect.Y + waveRect.Height + (layout.IsCompact ? 14f : 18f);
-        float diffH = layout.IsCompact ? 106f : 122f;
+        float diffH = layout.IsCompact ? 106f : 126f;
         float diffGap = 12f;
-        float diffW = (innerW - diffGap * 2f) / 3f;
 
-        DifficultyPreset[] diffs = [DifficultyPreset.Easy, DifficultyPreset.Normal, DifficultyPreset.Hard];
-        for (int i = 0; i < diffs.Length; i++)
+        if (entry.Metadata.IsImportedOsu)
         {
-            DifficultyPreset diff = diffs[i];
-            Rectangle cardRect = new(innerX + i * (diffW + diffGap), diffY, diffW, diffH);
-            entry.Beatmaps.TryGetValue(diff, out Beatmap? diffMap);
-            entry.BestScores.TryGetValue(diff, out PlayScoreRecord? bestScore);
-            bool isSelected = diff == _selectedDifficulty;
+            IReadOnlyList<Beatmap> osuMaps = entry.GetOrderedBeatmaps();
+            int visibleCols = Math.Clamp(osuMaps.Count, 1, 3);
+            float cardW = (innerW - diffGap * (visibleCols - 1)) / visibleCols;
 
-            if (RenderDifficultyCard(cardRect, diff, diffMap, bestScore, isSelected, theme, blocked) && !blocked && diffMap is not null)
+            if (osuMaps.Count <= 3)
             {
-                _selectedDifficulty = diff;
-                _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
-                activeMap = diffMap;
+                for (int i = 0; i < osuMaps.Count; i++)
+                {
+                    Beatmap map = osuMaps[i];
+                    Rectangle cardRect = new(innerX + i * (cardW + diffGap), diffY, cardW, diffH);
+                    PlayScoreRecord? bestScore = entry.GetBestScore(map);
+                    bool isSelected = i == Math.Clamp(_selectedBeatmapIndex, 0, osuMaps.Count - 1);
+
+                    if (RenderCustomDifficultyCard(cardRect, map, bestScore, isSelected, theme, blocked) && !blocked)
+                    {
+                        _selectedBeatmapIndex = i;
+                        _selectedDifficulty = map.Difficulty;
+                        _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
+                        activeMap = map;
+                    }
+                }
+            }
+            else
+            {
+                // Scrollable horizontal strip for .osz packs with 4+ difficulties
+                Rectangle stripViewport = new(innerX, diffY, innerW, diffH);
+                float totalW = osuMaps.Count * cardW + (osuMaps.Count - 1) * diffGap;
+                float maxScroll = MathF.Max(0f, totalW - innerW);
+                Vector2 mouse = Raylib.GetMousePosition();
+                bool inStrip = !blocked && Raylib.CheckCollisionPointRec(mouse, stripViewport);
+                if (inStrip)
+                {
+                    float wheel = Raylib.GetMouseWheelMove();
+                    if (MathF.Abs(wheel) > 0.01f)
+                        _osuDiffScrollOffset = Math.Clamp(_osuDiffScrollOffset - wheel * 80f, 0f, maxScroll);
+                }
+                _osuDiffScrollOffset = Math.Clamp(_osuDiffScrollOffset, 0f, maxScroll);
+
+                Raylib.BeginScissorMode((int)stripViewport.X, (int)stripViewport.Y, (int)stripViewport.Width, (int)stripViewport.Height);
+                for (int i = 0; i < osuMaps.Count; i++)
+                {
+                    Beatmap map = osuMaps[i];
+                    Rectangle cardRect = new(innerX + i * (cardW + diffGap) - _osuDiffScrollOffset, diffY, cardW, diffH);
+                    if (cardRect.X + cardRect.Width < stripViewport.X || cardRect.X > stripViewport.X + stripViewport.Width)
+                        continue;
+
+                    PlayScoreRecord? bestScore = entry.GetBestScore(map);
+                    bool isSelected = i == Math.Clamp(_selectedBeatmapIndex, 0, osuMaps.Count - 1);
+                    if (RenderCustomDifficultyCard(cardRect, map, bestScore, isSelected, theme, blocked || !inStrip) && !blocked && inStrip)
+                    {
+                        _selectedBeatmapIndex = i;
+                        _selectedDifficulty = map.Difficulty;
+                        _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
+                        activeMap = map;
+                    }
+                }
+                Raylib.EndScissorMode();
+            }
+        }
+        else
+        {
+            float diffW = (innerW - diffGap * 2f) / 3f;
+            DifficultyPreset[] diffs = [DifficultyPreset.Easy, DifficultyPreset.Normal, DifficultyPreset.Hard];
+            for (int i = 0; i < diffs.Length; i++)
+            {
+                DifficultyPreset diff = diffs[i];
+                Rectangle cardRect = new(innerX + i * (diffW + diffGap), diffY, diffW, diffH);
+                entry.Beatmaps.TryGetValue(diff, out Beatmap? diffMap);
+                entry.BestScores.TryGetValue(diff, out PlayScoreRecord? bestScore);
+                bool isSelected = diff == _selectedDifficulty;
+
+                if (RenderDifficultyCard(cardRect, diff, diffMap, bestScore, isSelected, theme, blocked) && !blocked && diffMap is not null)
+                {
+                    _selectedDifficulty = diff;
+                    _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
+                    activeMap = diffMap;
+                }
             }
         }
 
@@ -1530,7 +1762,12 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         float playW = Math.Clamp(innerW * 0.34f, 180f, 250f);
 
         Rectangle regenRect = new(innerX, actionY, regenW, btnH);
-        string regenLabel = entry.IsBuiltInDemo ? "Demo Fixo" : "Regerar";
+        bool canRegen = !blocked && !entry.IsBuiltInDemo && !entry.Metadata.IsImportedOsu;
+        string regenLabel = entry.IsBuiltInDemo
+            ? "Demo Fixo"
+            : (entry.Metadata.IsImportedOsu
+                ? "Mapa osu!"
+                : (entry.Metadata.GeneratorVersion < BeatmapGeneratorPipeline.CurrentGeneratorVersion ? "Atualizar Mapa" : "Regerar"));
         if (UiPrimitives.DrawButton(
                 regenRect,
                 regenLabel,
@@ -1540,7 +1777,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 isSelected: false,
                 audio: _audio,
                 fontSize: 16,
-                enabled: !blocked && !entry.IsBuiltInDemo) && !blocked && !entry.IsBuiltInDemo)
+                enabled: canRegen) && canRegen)
         {
             StartRegeneratePipeline(entry);
         }
@@ -1675,6 +1912,69 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         return clicked;
     }
 
+    private bool RenderCustomDifficultyCard(
+        Rectangle rect,
+        Beatmap map,
+        PlayScoreRecord? bestScore,
+        bool isSelected,
+        UiTheme theme,
+        bool blocked)
+    {
+        Vector2 mouse = Raylib.GetMousePosition();
+        bool hovered = !blocked && Raylib.CheckCollisionPointRec(mouse, rect);
+        bool clicked = hovered && Raylib.IsMouseButtonPressed(MouseButton.Left);
+
+        Color diffColor = map.StarRating switch
+        {
+            < 2.7 => theme.EasyColor,
+            < 4.2 => theme.NormalColor,
+            < 5.5 => theme.HardColor,
+            _ => theme.SecondaryAccent
+        };
+
+        UiPrimitives.DrawGlassPanel(
+            rect,
+            theme,
+            radius: 12f,
+            highlighted: isSelected || hovered,
+            accentOverride: diffColor);
+
+        Raylib.DrawRectangleRounded(
+            new Rectangle(rect.X + 12f, rect.Y + 8f, rect.Width - 24f, 4f),
+            0.5f,
+            4,
+            diffColor);
+
+        string srText = $"★ {map.StarRating:F2}";
+        float srW = _fonts.MeasureText(srText, 14, bold: true).X;
+        string name = _fonts.TruncateWithEllipsis(map.DisplayDifficultyName, 15, MathF.Max(40f, rect.Width - srW - 34f), bold: true);
+        _fonts.DrawText(name, new Vector2(rect.X + 14f, rect.Y + 20f), 15, theme.TextPrimary, bold: true);
+        _fonts.DrawTextRight(srText, new Vector2(rect.X + rect.Width - 14f, rect.Y + 20f), 14, diffColor, bold: true);
+
+        if (bestScore is not null)
+        {
+            string gradeStr = bestScore.Grade.ToString();
+            Rectangle gradeBadge = new(rect.X + 14f, rect.Y + rect.Height - 46f, 34f, 30f);
+            Raylib.DrawRectangleRounded(gradeBadge, 0.35f, 6, UiTheme.WithAlpha(diffColor, theme.IsLightMode ? 0.16f : 0.24f));
+            Raylib.DrawRectangleRoundedLinesEx(gradeBadge, 0.35f, 6, 1.0f, UiTheme.WithAlpha(diffColor, 0.75f));
+            _fonts.DrawTextCentered(
+                gradeStr,
+                new Vector2(gradeBadge.X + gradeBadge.Width * 0.5f, gradeBadge.Y + gradeBadge.Height * 0.5f),
+                15,
+                theme.IsLightMode ? theme.TextPrimary : diffColor,
+                bold: true);
+            _fonts.DrawText($"{bestScore.Score:N0}", new Vector2(gradeBadge.X + 42f, gradeBadge.Y + 2f), 13, theme.TextPrimary, bold: true);
+            _fonts.DrawText($"{bestScore.Accuracy:F2}%", new Vector2(gradeBadge.X + 42f, gradeBadge.Y + 17f), 12, theme.TextMuted);
+        }
+        else
+        {
+            string sub = string.IsNullOrWhiteSpace(map.Creator) ? "osu!standard" : $"por {map.Creator}";
+            _fonts.DrawText(_fonts.TruncateWithEllipsis(sub, 12, rect.Width - 28f), new Vector2(rect.X + 14f, rect.Y + rect.Height - 32f), 12, theme.TextMuted);
+        }
+
+        return clicked;
+    }
+
     private void DrawStatPill(Rectangle rect, string label, string value, UiTheme theme)
     {
         float round = UiPrimitives.ComputeRoundness(rect, 10f);
@@ -1740,7 +2040,12 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
         UiPrimitives.DrawGlassPanel(card, theme, radius: 18f, highlighted: true);
 
-        string title = kind == JobKind.Import ? "Importando & Analisando MP3" : "Regerando Mapas";
+        string title = kind switch
+        {
+            JobKind.Import => "Importando & Analisando MP3",
+            JobKind.ImportOsz => "Importando Mapa osu!",
+            _ => "Regerando Mapas"
+        };
         _fonts.DrawTextCentered(title, new Vector2(card.X + cardW * 0.5f, card.Y + 40f), 22, theme.TextPrimary, bold: true);
 
         string safeStage = _fonts.TruncateWithEllipsis(stage, 15, cardW - 60f);
@@ -1831,9 +2136,9 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
             try
             {
-                if (img.Width > 256 || img.Height > 256)
+                if (img.Width > 1024 || img.Height > 1024)
                 {
-                    float scale = 256f / Math.Max(img.Width, img.Height);
+                    float scale = 1024f / Math.Max(img.Width, img.Height);
                     int targetW = Math.Max(16, (int)MathF.Round(img.Width * scale));
                     int targetH = Math.Max(16, (int)MathF.Round(img.Height * scale));
                     Raylib.ImageResize(ref img, targetW, targetH);
@@ -1846,7 +2151,8 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                     return null;
                 }
 
-                Raylib.SetTextureFilter(tex, TextureFilter.Bilinear);
+                Raylib.GenTextureMipmaps(ref tex);
+                Raylib.SetTextureFilter(tex, TextureFilter.Trilinear);
                 Raylib.SetTextureWrap(tex, TextureWrap.Clamp);
 
                 while (_thumbnailCache.Count >= MaxCachedThumbnails && _thumbnailCacheOrder.Count > 0)
@@ -2229,6 +2535,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     private enum JobKind
     {
         Import,
+        ImportOsz,
         Regenerate
     }
 
@@ -2243,7 +2550,10 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         public string? ErrorMessage { get; set; }
         public DecodedMp3? Decoded { get; set; }
         public BeatmapGenerationResult? Generated { get; set; }
+        public ImportedOszBundle? ImportedOsz { get; set; }
         public Dictionary<DifficultyPreset, Beatmap>? RegeneratedBeatmaps { get; set; }
+        public TempoAnalysisResult? RegeneratedTempo { get; set; }
+        public double? RegeneratedPreviewMs { get; set; }
         public CachedSongAudio? RegenCachedAudio { get; set; }
     }
 }

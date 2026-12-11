@@ -10,7 +10,7 @@ namespace OsuDaShopee.Game.Rendering;
 /// </summary>
 public sealed class FontManager : IDisposable
 {
-    public const int AtlasSize = 2048;
+    public const int AtlasSize = 4096;
     private const int GlyphPadding = 1;
     private const int MinFontSize = 8;
     private const int MaxFontSize = 160;
@@ -305,7 +305,7 @@ public sealed class FontManager : IDisposable
         Image blank = Raylib.GenImageColor(AtlasSize, AtlasSize, new Color(255, 255, 255, 0));
         Texture2D tex = Raylib.LoadTextureFromImage(blank);
         Raylib.UnloadImage(blank);
-        Raylib.SetTextureFilter(tex, TextureFilter.Bilinear);
+        Raylib.SetTextureFilter(tex, TextureFilter.Point);
         Raylib.SetTextureWrap(tex, TextureWrap.Clamp);
         return tex;
     }

@@ -54,37 +54,130 @@ public static class ProceduralHitsounds
         int targetSampleRate,
         string skinOverrideDir)
     {
-        string[] wavFiles;
+        string[] audioFiles;
         try
         {
-            wavFiles = Directory.GetFiles(skinOverrideDir, "*.wav", SearchOption.TopDirectoryOnly);
+            audioFiles = Directory.GetFiles(skinOverrideDir, "*.*", SearchOption.TopDirectoryOnly)
+                .Where(f =>
+                {
+                    string ext = Path.GetExtension(f);
+                    return ext.Equals(".wav", StringComparison.OrdinalIgnoreCase)
+                        || ext.Equals(".mp3", StringComparison.OrdinalIgnoreCase);
+                })
+                // Process .mp3 first so explicit .wav overrides take precedence when both exist.
+                .OrderBy(f => Path.GetExtension(f).Equals(".wav", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                .ToArray();
         }
         catch
         {
             return;
         }
 
-        foreach (string wavPath in wavFiles)
+        foreach (string filePath in audioFiles)
         {
-            string stem = Path.GetFileNameWithoutExtension(wavPath);
-            if (!Enum.TryParse(stem, ignoreCase: true, out SoundEffectId id))
+            string stem = Path.GetFileNameWithoutExtension(filePath);
+            if (int.TryParse(stem, out _) || !Enum.TryParse(stem, ignoreCase: true, out SoundEffectId id) || !Enum.IsDefined(id))
                 continue;
 
             try
             {
-                using var reader = new AudioFileReader(wavPath);
-                float[] decoded = AudioResampler.DrainToStereo(reader, targetSampleRate);
+                float[] decoded = DecodeSkinAudioFile(filePath, targetSampleRate);
                 if (decoded.Length >= 2 && HasAudibleSignal(decoded))
                 {
+                    decoded = TrimLeadingAndTrailingSilence(decoded, targetSampleRate);
                     CapPeak(decoded, MaxAllowedPeak);
                     bank[id] = decoded;
                 }
             }
             catch
             {
-                // Corrupt or unsupported override WAV falls back cleanly to synthesized sound.
+                // Corrupt or unsupported override audio falls back cleanly to synthesized sound.
             }
         }
+    }
+
+    private static float[] DecodeSkinAudioFile(string filePath, int targetSampleRate)
+    {
+        if (Path.GetExtension(filePath).Equals(".mp3", StringComparison.OrdinalIgnoreCase))
+        {
+            using var reader = new MediaFoundationReader(filePath);
+            return AudioResampler.DrainToStereo(reader.ToSampleProvider(), targetSampleRate);
+        }
+
+        using var wavReader = new AudioFileReader(filePath);
+        return AudioResampler.DrainToStereo(wavReader, targetSampleRate);
+    }
+
+    private static float[] TrimLeadingAndTrailingSilence(float[] stereoPcm, int sampleRate)
+    {
+        int frames = stereoPcm.Length / 2;
+        if (frames <= 64)
+            return stereoPcm;
+
+        float peak = 0f;
+        for (int i = 0; i < stereoPcm.Length; i++)
+        {
+            float a = MathF.Abs(stereoPcm[i]);
+            if (float.IsFinite(a) && a > peak)
+                peak = a;
+        }
+
+        if (peak <= 1e-5f)
+            return stereoPcm;
+
+        float startThreshold = peak * 0.015f;
+        float endThreshold = peak * 0.004f;
+        int leadPadFrames = Math.Max(1, sampleRate / 2000); // ~0.5 ms tight attack ramp
+        int tailPadFrames = Math.Max(1, sampleRate / 100);  // ~10 ms clean decay tail
+
+        int startFrame = 0;
+        for (int f = 0; f < frames; f++)
+        {
+            float a = MathF.Max(MathF.Abs(stereoPcm[f * 2]), MathF.Abs(stereoPcm[f * 2 + 1]));
+            if (a >= startThreshold)
+            {
+                startFrame = Math.Max(0, f - leadPadFrames);
+                break;
+            }
+        }
+
+        int endFrame = frames - 1;
+        for (int f = frames - 1; f >= startFrame; f--)
+        {
+            float a = MathF.Max(MathF.Abs(stereoPcm[f * 2]), MathF.Abs(stereoPcm[f * 2 + 1]));
+            if (a >= endThreshold)
+            {
+                endFrame = Math.Min(frames - 1, f + tailPadFrames);
+                break;
+            }
+        }
+
+        int trimmedFrames = endFrame - startFrame + 1;
+        if (trimmedFrames <= 0 || (startFrame == 0 && endFrame == frames - 1))
+            return stereoPcm;
+
+        var trimmed = new float[trimmedFrames * 2];
+        Array.Copy(stereoPcm, startFrame * 2, trimmed, 0, trimmed.Length);
+
+        // Apply tiny de-click fade-in/fade-out ramps at boundaries
+        int fadeIn = Math.Min(leadPadFrames, trimmedFrames);
+        for (int f = 0; f < fadeIn; f++)
+        {
+            float g = (float)f / fadeIn;
+            trimmed[f * 2] *= g;
+            trimmed[f * 2 + 1] *= g;
+        }
+
+        int fadeOut = Math.Min(tailPadFrames, trimmedFrames);
+        for (int f = 0; f < fadeOut; f++)
+        {
+            int idx = trimmedFrames - 1 - f;
+            float g = (float)f / fadeOut;
+            trimmed[idx * 2] *= g;
+            trimmed[idx * 2 + 1] *= g;
+        }
+
+        return trimmed;
     }
 
     private static float[] SynthesizeHitNormal(int sampleRate)

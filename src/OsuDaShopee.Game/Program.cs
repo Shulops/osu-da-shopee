@@ -1,4 +1,5 @@
 ﻿using System.Diagnostics;
+using System.Runtime.InteropServices;
 using OsuDaShopee.Audio;
 using OsuDaShopee.Core.Settings;
 using OsuDaShopee.Core.Storage;
@@ -11,30 +12,63 @@ namespace OsuDaShopee.Game;
 
 internal static class Program
 {
-    private const int InitialWindowWidth = 1280;
-    private const int InitialWindowHeight = 720;
+    private const int FullHdWidth = 1920;
+    private const int FullHdHeight = 1080;
+    private const int HdWidth = 1280;
+    private const int HdHeight = 720;
     private const int MinWindowWidth = 960;
     private const int MinWindowHeight = 600;
+
+    private static readonly IntPtr DpiAwarenessContextPerMonitorAwareV2 = new(-4);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDPIAware();
 
     [STAThread]
     private static int Main(string[] args)
     {
+        EnablePerMonitorDpiAwareness();
         bool isSmokeTest = args.Any(a => string.Equals(a, "--smoke-test", StringComparison.OrdinalIgnoreCase));
         return isSmokeTest ? RunSmokeTest() : RunApplication();
     }
 
+    private static void EnablePerMonitorDpiAwareness()
+    {
+        try
+        {
+            if (!SetProcessDpiAwarenessContext(DpiAwarenessContextPerMonitorAwareV2))
+                SetProcessDPIAware();
+        }
+        catch
+        {
+            // Ignore on platforms/hosts where DPI awareness is already locked by manifest.
+        }
+    }
+
     private static int RunApplication()
     {
-        Raylib.SetConfigFlags(ConfigFlags.Msaa4xHint | ConfigFlags.ResizableWindow);
-        Raylib.InitWindow(InitialWindowWidth, InitialWindowHeight, "OSU DA SHOPEE");
+        var store = new LibraryStore(AppContext.BaseDirectory);
+        UserSettings settings = store.LoadSettings();
+
+        // PerMonitorV2 DPI awareness (manifest + Win32) already provides 1:1 physical pixels without DWM scaling.
+        // Do NOT set HighDpiWindow on Windows, or GLFW scales 1920x1080 by OS scale (e.g. 125% -> 2400x1350 overflow!).
+        ConfigFlags initFlags = ConfigFlags.Msaa4xHint | ConfigFlags.ResizableWindow;
+        if (settings.DisplayMode == DisplayMode.BorderlessFullscreen)
+            initFlags |= ConfigFlags.UndecoratedWindow;
+
+        int initW = settings.DisplayMode == DisplayMode.Windowed720p ? HdWidth : FullHdWidth;
+        int initH = settings.DisplayMode == DisplayMode.Windowed720p ? HdHeight : FullHdHeight;
+
+        Raylib.SetConfigFlags(initFlags);
+        Raylib.InitWindow(initW, initH, "OSU DA SHOPEE");
         Raylib.SetWindowMinSize(MinWindowWidth, MinWindowHeight);
-        CenterWindowOnCurrentMonitor(InitialWindowWidth, InitialWindowHeight);
+        ApplyDisplayMode(settings.DisplayMode);
 
         // Disable Raylib's default Esc-closes-window key so Esc pauses gameplay or closes overlays!
         Raylib.SetExitKey(KeyboardKey.Null);
-
-        var store = new LibraryStore(AppContext.BaseDirectory);
-        UserSettings settings = store.LoadSettings();
         ApplyFpsCap(settings.FpsCap);
 
         AudioEngine? audio = null;
@@ -67,7 +101,8 @@ internal static class Program
                 audio,
                 sliders,
                 ApplyFpsCap,
-                () => screens.CloseOverlay());
+                () => screens.CloseOverlay(),
+                ApplyDisplayMode);
 
             songSelect = new SongSelectScreen(
                 store,
@@ -92,6 +127,19 @@ internal static class Program
                 prevTicks = nowTicks;
                 if (!double.IsFinite(dtSec) || dtSec < 0.0)
                     dtSec = 0.0;
+
+                bool toggleFullscreen = Raylib.IsKeyPressed(KeyboardKey.F11)
+                    || ((Raylib.IsKeyDown(KeyboardKey.LeftAlt) || Raylib.IsKeyDown(KeyboardKey.RightAlt))
+                        && Raylib.IsKeyPressed(KeyboardKey.Enter));
+                if (toggleFullscreen)
+                {
+                    settings.DisplayMode = settings.DisplayMode == DisplayMode.BorderlessFullscreen
+                        ? DisplayMode.Windowed1080p
+                        : DisplayMode.BorderlessFullscreen;
+                    ApplyDisplayMode(settings.DisplayMode);
+                    sliders.InvalidateAll();
+                    try { store.SaveSettings(settings); } catch { }
+                }
 
                 screens.Update(dtSec);
 
@@ -141,7 +189,7 @@ internal static class Program
         try
         {
             Raylib.SetConfigFlags(ConfigFlags.HiddenWindow | ConfigFlags.Msaa4xHint);
-            Raylib.InitWindow(InitialWindowWidth, InitialWindowHeight, "OSU DA SHOPEE - Smoke Test");
+            Raylib.InitWindow(FullHdWidth, FullHdHeight, "OSU DA SHOPEE - Smoke Test");
             Raylib.SetExitKey(KeyboardKey.Null);
             Raylib.SetTargetFPS(0);
 
@@ -321,14 +369,31 @@ internal static class Program
         }
     }
 
-    private static void CenterWindowOnCurrentMonitor(int width, int height)
+    private static void ApplyDisplayMode(DisplayMode mode)
     {
+        if (!Raylib.IsWindowReady())
+            return;
+
         int monitor = Raylib.GetCurrentMonitor();
         int monW = Raylib.GetMonitorWidth(monitor);
         int monH = Raylib.GetMonitorHeight(monitor);
-        if (monW > width && monH > height)
+        if (monW <= 0) monW = FullHdWidth;
+        if (monH <= 0) monH = FullHdHeight;
+        System.Numerics.Vector2 monPos = Raylib.GetMonitorPosition(monitor);
+
+        if (mode == DisplayMode.BorderlessFullscreen)
         {
-            Raylib.SetWindowPosition((monW - width) / 2, (monH - height) / 2);
+            Raylib.SetWindowState(ConfigFlags.UndecoratedWindow);
+            Raylib.SetWindowPosition((int)monPos.X, (int)monPos.Y);
+            Raylib.SetWindowSize(monW, monH);
+        }
+        else
+        {
+            Raylib.ClearWindowState(ConfigFlags.UndecoratedWindow);
+            int targetW = mode == DisplayMode.Windowed1080p ? Math.Min(FullHdWidth, Math.Max(MinWindowWidth, monW - 40)) : Math.Min(HdWidth, monW);
+            int targetH = mode == DisplayMode.Windowed1080p ? Math.Min(FullHdHeight, Math.Max(MinWindowHeight, monH - 80)) : Math.Min(HdHeight, monH);
+            Raylib.SetWindowSize(targetW, targetH);
+            Raylib.SetWindowPosition((int)monPos.X + Math.Max(0, (monW - targetW) / 2), (int)monPos.Y + Math.Max(0, (monH - targetH) / 2));
         }
     }
 }
