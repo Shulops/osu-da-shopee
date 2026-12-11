@@ -16,10 +16,20 @@ public static class NativeFileDialog
     private const int OfnExplorer = 0x00080000;
     private const int MaxFileChars = 4096;
 
-    public static string? OpenMp3FileDialog(IntPtr? ownerHwnd = null, string title = "Importar Música (.mp3) ou Mapa osu! (.osz / .osu)")
+    public static string? OpenMp3FileDialog(IntPtr? ownerHwnd = null, string title = "Importar Música (.mp3), Mapa osu! (.osz / .osu) ou Skin (.osk)")
     {
-        const string filter = "Músicas e Mapas (*.mp3;*.osz;*.osu)\0*.mp3;*.osz;*.osu\0MP3 Audio (*.mp3)\0*.mp3\0osu! Beatmap (*.osz;*.osu)\0*.osz;*.osu\0All Files (*.*)\0*.*\0\0";
+        const string filter = "Músicas, Mapas e Skins (*.mp3;*.osz;*.osu;*.osk)\0*.mp3;*.osz;*.osu;*.osk\0MP3 Audio (*.mp3)\0*.mp3\0osu! Beatmap (*.osz;*.osu)\0*.osz;*.osu\0osu! Skin (*.osk)\0*.osk\0All Files (*.*)\0*.*\0\0";
+        return RunOpenFileDialog(filter, "mp3", title, ownerHwnd);
+    }
 
+    public static string? OpenSkinFileDialog(IntPtr? ownerHwnd = null, string title = "Importar Skin do osu! (.osk ou skin.ini da pasta)")
+    {
+        const string filter = "osu! Skin (*.osk;skin.ini)\0*.osk;skin.ini\0Pacote osu! Skin (*.osk)\0*.osk\0Arquivo skin.ini (importa a pasta)\0skin.ini\0All Files (*.*)\0*.*\0\0";
+        return RunOpenFileDialog(filter, "osk", title, ownerHwnd);
+    }
+
+    private static string? RunOpenFileDialog(string filter, string defExt, string title, IntPtr? ownerHwnd)
+    {
         IntPtr filterPtr = IntPtr.Zero;
         IntPtr filePtr = IntPtr.Zero;
 
@@ -45,7 +55,7 @@ public static class NativeFileDialog
                 lpstrInitialDir = null,
                 lpstrTitle = title,
                 Flags = OfnExplorer | OfnFileMustExist | OfnPathMustExist | OfnNoChangeDir | OfnHideReadOnly,
-                lpstrDefExt = "mp3"
+                lpstrDefExt = defExt
             };
 
             if (!GetOpenFileNameW(ref ofn))

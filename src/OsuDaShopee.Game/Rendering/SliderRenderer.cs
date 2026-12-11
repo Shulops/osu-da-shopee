@@ -54,7 +54,8 @@ public sealed class SliderRenderer : IDisposable
         float radiusOsu,
         Color bodyColor,
         UiTheme theme,
-        float fadeAlpha)
+        float fadeAlpha,
+        Color? borderOverride = null)
     {
         ArgumentNullException.ThrowIfNull(slider);
         int id = RuntimeHelpers.GetHashCode(slider);
@@ -65,6 +66,7 @@ public sealed class SliderRenderer : IDisposable
             tf,
             radiusOsu,
             bodyColor,
+            borderOverride,
             theme,
             fadeAlpha,
             Raylib.GetScreenWidth(),
@@ -87,6 +89,7 @@ public sealed class SliderRenderer : IDisposable
             tf,
             radiusOsu,
             bodyColor,
+            null,
             theme,
             fadeAlpha,
             Raylib.GetScreenWidth(),
@@ -104,7 +107,7 @@ public sealed class SliderRenderer : IDisposable
         int screenW,
         int screenH)
     {
-        DrawSliderInternal(sliderIndex, null, curve, tf, radiusOsu, bodyColor, theme, fadeAlpha, screenW, screenH);
+        DrawSliderInternal(sliderIndex, null, curve, tf, radiusOsu, bodyColor, null, theme, fadeAlpha, screenW, screenH);
     }
 
     public void Dispose()
@@ -123,6 +126,7 @@ public sealed class SliderRenderer : IDisposable
         PlayfieldTransform tf,
         float radiusOsu,
         Color bodyColor,
+        Color? borderOverride,
         UiTheme theme,
         float fadeAlpha,
         int screenW,
@@ -140,7 +144,9 @@ public sealed class SliderRenderer : IDisposable
         int safeW = Math.Max(1, screenW);
         int safeH = Math.Max(1, screenH);
         uint colorKey = ((uint)bodyColor.R << 24) | ((uint)bodyColor.G << 16) | ((uint)bodyColor.B << 8) | bodyColor.A;
-        var key = new SliderCacheKey(sliderId, theme.Id, safeW, safeH, colorKey);
+        Color resolvedBorder = borderOverride ?? (theme.IsLightMode ? new Color(248, 250, 252, 255) : Color.White);
+        uint borderKey = ((uint)resolvedBorder.R << 24) | ((uint)resolvedBorder.G << 16) | ((uint)resolvedBorder.B << 8) | resolvedBorder.A;
+        var key = new SliderCacheKey(sliderId, theme.Id, safeW, safeH, colorKey, borderKey);
 
         CachedSliderEntry? entry = null;
         if (_cache.TryGetValue(key, out LinkedListNode<CachedSliderEntry>? node))
@@ -159,7 +165,7 @@ public sealed class SliderRenderer : IDisposable
 
         if (entry is null)
         {
-            entry = BuildSliderCacheEntry(key, sliderObj, curve, tf, radiusOsu, bodyColor, theme, safeW, safeH);
+            entry = BuildSliderCacheEntry(key, sliderObj, curve, tf, radiusOsu, bodyColor, resolvedBorder, theme, safeW, safeH);
             if (entry is null)
                 return;
 
@@ -190,6 +196,7 @@ public sealed class SliderRenderer : IDisposable
         PlayfieldTransform tf,
         float radiusOsu,
         Color bodyColor,
+        Color borderColor,
         UiTheme theme,
         int screenW,
         int screenH)
@@ -258,7 +265,6 @@ public sealed class SliderRenderer : IDisposable
         Raylib.SetTextureFilter(rt.Texture, TextureFilter.Point);
         Raylib.SetTextureWrap(rt.Texture, TextureWrap.Clamp);
 
-        Color borderColor = theme.IsLightMode ? new Color(248, 250, 252, 255) : Color.White;
         _shaders.SetSliderDepthUniforms(borderColor, SliderBorderStart, SliderBodyAlpha, theme.IsGlossyAero);
 
         Raylib.BeginTextureMode(rt);
@@ -418,7 +424,8 @@ public sealed class SliderRenderer : IDisposable
         VisualThemeId ThemeId,
         int ScreenW,
         int ScreenH,
-        uint BodyColorRgba);
+        uint BodyColorRgba,
+        uint BorderColorRgba);
 
     private sealed class CachedSliderEntry(
         SliderCacheKey key,

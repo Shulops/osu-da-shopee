@@ -34,7 +34,7 @@ public sealed unsafe class FontFallbackChain : IDisposable
             loadedByPath,
             _regularFaces,
             [
-                ["segoeui.ttf"],
+                ["seguisb.ttf", "segoeui.ttf"],
                 ["seguisym.ttf"],
                 ["YuGothM.ttc", "yugothm.ttc", "meiryo.ttc", "msgothic.ttc"],
                 ["malgun.ttf"],
@@ -82,12 +82,33 @@ public sealed unsafe class FontFallbackChain : IDisposable
             return false;
         }
 
-        float scale = StbTrueType.stbtt_ScaleForPixelHeight(face.Info, height);
+        float scale = ComputeFontScale(face.Info, height);
         int adv = 0;
         int lsb = 0;
         StbTrueType.stbtt_GetCodepointHMetrics(face.Info, codepoint, &adv, &lsb);
         advanceWidth = adv * scale;
         return true;
+    }
+
+    public float GetKerningAdvance(int prevCodepoint, int nextCodepoint, int pixelHeight, bool bold = false)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (prevCodepoint < 0 || nextCodepoint < 0)
+            return 0f;
+
+        int height = Math.Clamp(pixelHeight, 6, 256);
+        FontFace? face1 = FindFaceForCodepoint(prevCodepoint, bold);
+        if (face1 is null)
+            return 0f;
+        FontFace? face2 = FindFaceForCodepoint(nextCodepoint, bold);
+        if (!ReferenceEquals(face1, face2))
+            return 0f;
+
+        int kern = StbTrueType.stbtt_GetCodepointKernAdvance(face1.Info, prevCodepoint, nextCodepoint);
+        if (kern == 0)
+            return 0f;
+
+        return kern * ComputeFontScale(face1.Info, height);
     }
 
     public (float Ascent, float Descent, float LineHeight) GetVerticalMetrics(int pixelHeight, bool bold = false)
@@ -99,7 +120,7 @@ public sealed unsafe class FontFallbackChain : IDisposable
             return (height * 0.80f, -height * 0.20f, height * 1.25f);
 
         FontFace primary = chain[0];
-        float scale = StbTrueType.stbtt_ScaleForPixelHeight(primary.Info, height);
+        float scale = ComputeFontScale(primary.Info, height);
         int ascent = 0;
         int descent = 0;
         int lineGap = 0;
@@ -114,40 +135,101 @@ public sealed unsafe class FontFallbackChain : IDisposable
         return (ascPx, descPx, lineHeightPx);
     }
 
-    public GlyphBitmap? RasterizeGlyph(int codepoint, int pixelHeight, bool bold = false)
+    public GlyphBitmap? RasterizeGlyph(int codepoint, int pixelHeight, bool bold = false, int rasterScale = 1)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (codepoint < 0)
             return null;
 
         int height = Math.Clamp(pixelHeight, 6, 256);
+        int outScale = Math.Clamp(rasterScale, 1, 4);
         FontFace? face = FindFaceForCodepoint(codepoint, bold);
         if (face is null)
             return null;
 
-        float scale = StbTrueType.stbtt_ScaleForPixelHeight(face.Info, height);
+        float logicalScale = ComputeFontScale(face.Info, height);
         int adv = 0;
         int lsb = 0;
         StbTrueType.stbtt_GetCodepointHMetrics(face.Info, codepoint, &adv, &lsb);
 
-        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-        StbTrueType.stbtt_GetCodepointBitmapBox(face.Info, codepoint, scale, scale, &x0, &y0, &x1, &y1);
+        float advancePx = adv * logicalScale;
+        float lsbPx = lsb * logicalScale;
 
-        int w = x1 - x0;
-        int h = y1 - y0;
-        float advancePx = adv * scale;
-        float lsbPx = lsb * scale;
+        // Supersample 2x beyond outScale (e.g. outScale=2 -> 4x4 SSAA!) for silky curves and crisp stems
+        const int ss = 2;
+        float renderScale = logicalScale * outScale * ss;
 
-        if (w <= 0 || h <= 0)
-            return new GlyphBitmap(codepoint, 0, 0, x0, y0, advancePx, lsbPx, Array.Empty<byte>());
+        int sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
+        StbTrueType.stbtt_GetCodepointBitmapBox(face.Info, codepoint, renderScale, renderScale, &sx0, &sy0, &sx1, &sy1);
 
-        byte[] pixels = new byte[w * h];
-        fixed (byte* outPtr = pixels)
+        int sw = sx1 - sx0;
+        int sh = sy1 - sy0;
+
+        if (sw <= 0 || sh <= 0)
+            return new GlyphBitmap(codepoint, 0, 0, sx0 / ss, sy0 / ss, advancePx, lsbPx, Array.Empty<byte>());
+
+        // Align bounding box to multiples of ss so downsampling preserves exact baseline/origin registration
+        int padLeft = ((sx0 % ss) + ss) % ss;
+        int padTop = ((sy0 % ss) + ss) % ss;
+        int alignedSx0 = sx0 - padLeft;
+        int alignedSy0 = sy0 - padTop;
+        int w = (sw + padLeft + ss - 1) / ss;
+        int h = (sh + padTop + ss - 1) / ss;
+
+        byte[] hiRes = new byte[sw * sh];
+        fixed (byte* outPtr = hiRes)
         {
-            StbTrueType.stbtt_MakeCodepointBitmap(face.Info, outPtr, w, h, w, scale, scale, codepoint);
+            StbTrueType.stbtt_MakeCodepointBitmap(face.Info, outPtr, sw, sh, sw, renderScale, renderScale, codepoint);
         }
 
-        return new GlyphBitmap(codepoint, w, h, x0, y0, advancePx, lsbPx, pixels);
+        // Downsample 2x2 -> 1 with optical sRGB stem-darkening gamma so small UI text looks razor-crisp
+        float gamma = height <= 18 ? 0.74f : (height <= 28 ? 0.80f : 0.86f);
+        byte[] pixels = new byte[w * h];
+        for (int y = 0; y < h; y++)
+        {
+            int syBase = y * ss - padTop;
+            for (int x = 0; x < w; x++)
+            {
+                int sxBase = x * ss - padLeft;
+                int sum = 0;
+                for (int dy = 0; dy < ss; dy++)
+                {
+                    int sy = syBase + dy;
+                    if ((uint)sy >= (uint)sh)
+                        continue;
+                    int row = sy * sw;
+                    for (int dx = 0; dx < ss; dx++)
+                    {
+                        int sx = sxBase + dx;
+                        if ((uint)sx < (uint)sw)
+                            sum += hiRes[row + sx];
+                    }
+                }
+
+                if (sum <= 0)
+                {
+                    pixels[y * w + x] = 0;
+                }
+                else
+                {
+                    float norm = sum / (255f * ss * ss);
+                    float sharpened = MathF.Pow(Math.Clamp(norm, 0f, 1f), gamma);
+                    pixels[y * w + x] = (byte)Math.Clamp((int)MathF.Round(sharpened * 255f), 0, 255);
+                }
+            }
+        }
+
+        return new GlyphBitmap(codepoint, w, h, alignedSx0 / ss, alignedSy0 / ss, advancePx, lsbPx, pixels);
+    }
+
+    private static float ComputeFontScale(StbTrueType.stbtt_fontinfo info, int pixelHeight)
+    {
+        // stbtt_ScaleForPixelHeight shrinks Segoe UI by ~25% due to tall internal ascent+descent metrics.
+        // ScaleForMappingEmToPixels * 0.88 matches native Windows/CSS typography legibility cleanly.
+        float emScale = StbTrueType.stbtt_ScaleForMappingEmToPixels(info, pixelHeight * 0.88f);
+        if (float.IsFinite(emScale) && emScale > 0f)
+            return emScale;
+        return StbTrueType.stbtt_ScaleForPixelHeight(info, pixelHeight);
     }
 
     public void Dispose()

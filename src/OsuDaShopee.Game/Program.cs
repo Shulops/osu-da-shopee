@@ -2,6 +2,7 @@
 using System.Runtime.InteropServices;
 using OsuDaShopee.Audio;
 using OsuDaShopee.Core.Settings;
+using OsuDaShopee.Core.Skins;
 using OsuDaShopee.Core.Storage;
 using OsuDaShopee.Game.Platform;
 using OsuDaShopee.Game.Rendering;
@@ -75,6 +76,7 @@ internal static class Program
         ShaderLibrary? shaders = null;
         FontManager? fonts = null;
         SliderRenderer? sliders = null;
+        OsuSkinManager? skins = null;
         SongSelectScreen? songSelect = null;
         ScreenManager? screens = null;
 
@@ -88,6 +90,12 @@ internal static class Program
             shaders = new ShaderLibrary();
             fonts = new FontManager();
             sliders = new SliderRenderer(shaders);
+            var skinStore = new OsuSkinStore(AppContext.BaseDirectory);
+            skins = new OsuSkinManager(skinStore, audio, sliders, skinDir);
+            if (!string.IsNullOrWhiteSpace(settings.ActiveSkinId) && !skins.ActivateSkin(settings.ActiveSkinId))
+            {
+                settings.ActiveSkinId = string.Empty;
+            }
             var cursorTrail = new CursorTrailRenderer();
             var input = new InputManager();
             screens = new ScreenManager(themes);
@@ -102,7 +110,8 @@ internal static class Program
                 sliders,
                 ApplyFpsCap,
                 () => screens.CloseOverlay(),
-                ApplyDisplayMode);
+                ApplyDisplayMode,
+                skins);
 
             songSelect = new SongSelectScreen(
                 store,
@@ -115,7 +124,8 @@ internal static class Program
                 cursorTrail,
                 input,
                 screens,
-                () => screens.OpenOverlay(settingsOverlay));
+                () => screens.OpenOverlay(settingsOverlay),
+                skins);
 
             screens.SetScreenImmediate(songSelect);
 
@@ -164,6 +174,7 @@ internal static class Program
             }
 
             songSelect?.Dispose();
+            skins?.Dispose();
             sliders?.Dispose();
             fonts?.Dispose();
             shaders?.Dispose();
@@ -183,6 +194,7 @@ internal static class Program
         ShaderLibrary? shaders = null;
         FontManager? fonts = null;
         SliderRenderer? sliders = null;
+        OsuSkinManager? skins = null;
         SongSelectScreen? songSelect = null;
         ScreenManager? screens = null;
 
@@ -215,6 +227,8 @@ internal static class Program
             Console.WriteLine($"FontManager ready (ASCII={hasAscii}, CJK={hasCjk})");
 
             sliders = new SliderRenderer(shaders);
+            var skinStore = new OsuSkinStore(tempRoot);
+            skins = new OsuSkinManager(skinStore, audio, sliders, skinDir);
             var cursorTrail = new CursorTrailRenderer();
             var input = new InputManager();
             screens = new ScreenManager(themes);
@@ -227,7 +241,9 @@ internal static class Program
                 audio,
                 sliders,
                 ApplyFpsCap,
-                () => screens.CloseOverlay());
+                () => screens.CloseOverlay(),
+                ApplyDisplayMode,
+                skins);
 
             songSelect = new SongSelectScreen(
                 store,
@@ -240,7 +256,8 @@ internal static class Program
                 cursorTrail,
                 input,
                 screens,
-                () => screens.OpenOverlay(settingsOverlay));
+                () => screens.OpenOverlay(settingsOverlay),
+                skins);
 
             screens.SetScreenImmediate(songSelect);
 
@@ -315,6 +332,7 @@ internal static class Program
         {
             screens?.Shutdown();
             songSelect?.Dispose();
+            skins?.Dispose();
             sliders?.Dispose();
             fonts?.Dispose();
             shaders?.Dispose();

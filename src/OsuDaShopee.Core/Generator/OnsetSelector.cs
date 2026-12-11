@@ -58,6 +58,9 @@ public sealed class OnsetSelector
         float[] snare = SanitizeArray(features.SnareFlux, n, 0f);
         float[] high = SanitizeArray(features.HighFlux, n, 0f);
         float[] melody = SanitizeArray(features.MelodyFlux, n, 0f);
+        float[] vocal = features.VocalFlux is { Length: > 0 }
+            ? SanitizeArray(features.VocalFlux, n, 0f)
+            : melody;
         float[] combinedPerc = SanitizeArray(features.CombinedPercussiveNovelty, n, 0f);
         float[] sustain = SanitizeArray(features.HarmonicSustain, n, 0f);
         float[] macro2 = SanitizeArray(features.MacroEnergy2s, n, 0f);
@@ -67,18 +70,21 @@ public sealed class OnsetSelector
         float maxSnare = MaxValue(snare);
         float maxHigh = MaxValue(high);
         float maxMelody = MaxValue(melody);
+        float maxVocal = MaxValue(vocal);
         float maxPerc = MaxValue(combinedPerc);
         float maxMacro = MaxValue(macro2);
 
-        if (maxPerc < 1e-4f && maxMelody < 1e-4f && maxMacro < 1e-4f)
+        if (maxPerc < 1e-4f && maxMelody < 1e-4f && maxVocal < 1e-4f && maxMacro < 1e-4f)
             return new List<SelectedNoteEvent>();
 
         List<TimingPoint> timingPoints = TimingPointUtility.Normalize(tempo.TimingPoints);
 
+        float refMax = System.Math.Max(maxPerc, System.Math.Max(maxMelody, maxVocal));
         float kickGain = ComputeBandGain(kick, maxKick, maxPerc);
         float snareGain = ComputeBandGain(snare, maxSnare, maxPerc);
         float highGain = ComputeBandGain(high, maxHigh, maxPerc);
-        float melodyGain = ComputeBandGain(melody, maxMelody, System.Math.Max(maxPerc, maxMelody));
+        float melodyGain = ComputeBandGain(melody, maxMelody, refMax);
+        float vocalGain = ComputeBandGain(vocal, maxVocal, refMax);
 
         // 1. Detect high-energy sparse-percussive plateaus for Spinners before note selection
         List<SpinnerCandidate> spinners = DetectSpinnerPlateaus(
@@ -92,16 +98,15 @@ public sealed class OnsetSelector
             timingPoints,
             maxPerc);
 
-        // 2. Build weighted onset signal per difficulty
-        float[] signal = BuildDifficultySignal(difficulty, n, kick, snare, high, melody, kickGain, snareGain, highGain, melodyGain);
+        // 2. Build vocal/melody-led sing-along onset signal per difficulty
+        float[] signal = BuildDifficultySignal(difficulty, n, kick, snare, high, melody, vocal, kickGain, snareGain, highGain, melodyGain, vocalGain);
         float maxSig = MaxValue(signal);
         if (maxSig < 1e-4f && spinners.Count == 0)
             return new List<SelectedNoteEvent>();
 
         float p95Sig = PercentilePositive(signal, 0.95f);
 
-        // 3. Adaptive local peak picking across combined signal and active sub-bands
-        // Tighter prominence & noise floors prevent compressed-audio hiss spam and align circles strictly to audible hits.
+        // 3. Adaptive local peak picking prioritizing sung syllables & melodic phrases over metronome drum spam
         var rawCandidates = new List<CandidatePeak>();
         CollectAdaptivePeaks(
             signal,
@@ -109,36 +114,56 @@ public sealed class OnsetSelector
             durationMs,
             kStd: difficulty switch
             {
-                DifficultyPreset.Easy => 1.25f,
-                DifficultyPreset.Normal => 0.85f,
-                DifficultyPreset.Hard => 0.55f,
-                _ => 0.85f
+                DifficultyPreset.Easy => 1.30f,
+                DifficultyPreset.Normal => 0.95f,
+                DifficultyPreset.Hard => 0.62f,
+                _ => 0.95f
             },
             minAbsFloor: difficulty switch
             {
-                DifficultyPreset.Easy => MathF.Max(0.10f, 0.24f * maxSig),
-                DifficultyPreset.Normal => MathF.Max(0.06f, 0.13f * maxSig),
-                DifficultyPreset.Hard => MathF.Max(0.045f, 0.085f * maxSig),
-                _ => 0.06f
+                DifficultyPreset.Easy => MathF.Max(0.10f, 0.25f * maxSig),
+                DifficultyPreset.Normal => MathF.Max(0.065f, 0.16f * maxSig),
+                DifficultyPreset.Hard => MathF.Max(0.045f, 0.10f * maxSig),
+                _ => 0.065f
             },
             weightMultiplier: 1.0f,
             rawCandidates);
 
+        // Dedicated vocal/melody syllable peaks ensure quiet verses & sung phrases always sing along cleanly
+        if (vocalGain > 0f)
+        {
+            float vocalK = difficulty switch
+            {
+                DifficultyPreset.Easy => 1.45f,
+                DifficultyPreset.Normal => 1.00f,
+                DifficultyPreset.Hard => 0.72f,
+                _ => 1.00f
+            };
+            float vocalFloor = difficulty switch
+            {
+                DifficultyPreset.Easy => MathF.Max(0.08f, 0.28f * maxVocal),
+                DifficultyPreset.Normal => MathF.Max(0.06f, 0.18f * maxVocal),
+                DifficultyPreset.Hard => MathF.Max(0.045f, 0.12f * maxVocal),
+                _ => 0.06f
+            };
+            CollectAdaptivePeaks(vocal, frameDurationMs, durationMs, vocalK, vocalFloor, vocalGain * 1.15f, rawCandidates);
+        }
+
         if (difficulty != DifficultyPreset.Easy)
         {
-            float bandK = difficulty == DifficultyPreset.Hard ? 0.62f : 0.92f;
-            float bandFloorFrac = difficulty == DifficultyPreset.Hard ? 0.14f : 0.20f;
-
-            if (snareGain > 0f)
-                CollectAdaptivePeaks(snare, frameDurationMs, durationMs, bandK, MathF.Max(0.06f, bandFloorFrac * maxSnare), snareGain * 0.92f, rawCandidates);
+            float bandK = difficulty == DifficultyPreset.Hard ? 0.72f : 1.08f;
+            float bandFloorFrac = difficulty == DifficultyPreset.Hard ? 0.16f : 0.24f;
 
             if (melodyGain > 0f)
-                CollectAdaptivePeaks(melody, frameDurationMs, durationMs, bandK + 0.08f, MathF.Max(0.055f, (bandFloorFrac + 0.03f) * maxMelody), melodyGain * 0.82f, rawCandidates);
+                CollectAdaptivePeaks(melody, frameDurationMs, durationMs, bandK, MathF.Max(0.055f, bandFloorFrac * maxMelody), melodyGain * 0.95f, rawCandidates);
+
+            if (snareGain > 0f)
+                CollectAdaptivePeaks(snare, frameDurationMs, durationMs, bandK + 0.10f, MathF.Max(0.06f, (bandFloorFrac + 0.04f) * maxSnare), snareGain * 0.85f, rawCandidates);
 
             if (highGain > 0f && difficulty == DifficultyPreset.Hard)
             {
-                float highFloor = MathF.Max(0.05f, 0.14f * maxHigh);
-                CollectAdaptivePeaks(high, frameDurationMs, durationMs, 0.52f, highFloor, highGain * 0.88f, rawCandidates);
+                float highFloor = MathF.Max(0.06f, 0.24f * maxHigh);
+                CollectAdaptivePeaks(high, frameDurationMs, durationMs, 0.85f, highFloor, highGain * 0.72f, rawCandidates);
             }
         }
 
@@ -155,6 +180,7 @@ public sealed class OnsetSelector
             snare,
             high,
             melody,
+            vocal,
             maxKick,
             maxPerc,
             maxSig,
@@ -162,7 +188,8 @@ public sealed class OnsetSelector
             kickGain,
             snareGain,
             highGain,
-            melodyGain);
+            melodyGain,
+            vocalGain);
 
         // 5. Coalesce duplicates within 30 ms
         List<SnappedPeak> coalesced = CoalescePeaks(snappedCandidates);
@@ -174,7 +201,7 @@ public sealed class OnsetSelector
         if (difficulty == DifficultyPreset.Hard)
             ioiFiltered = CapHardBurstsAndMarkStreams(ioiFiltered, timingPoints);
 
-        // 8. Merge circles + spinners chronologically, then classify eligible Sliders
+        // 8. Merge circles + spinners chronologically, then build sing-along Sliders (with vocal sustain absorption)
         return BuildFinalEvents(
             ioiFiltered,
             spinners,
@@ -183,10 +210,12 @@ public sealed class OnsetSelector
             durationMs,
             frameDurationMs,
             combinedPerc,
+            vocal,
             sustain,
             macro2,
             centroid,
-            maxPerc);
+            maxPerc,
+            vocalGain);
     }
 
     private static List<SpinnerCandidate> DetectSpinnerPlateaus(
@@ -319,10 +348,12 @@ public sealed class OnsetSelector
         float[] snare,
         float[] high,
         float[] melody,
+        float[] vocal,
         float kickGain,
         float snareGain,
         float highGain,
-        float melodyGain)
+        float melodyGain,
+        float vocalGain)
     {
         float[] signal = new float[n];
         for (int t = 0; t < n; t++)
@@ -331,13 +362,14 @@ public sealed class OnsetSelector
             float s = snare[t] * snareGain;
             float h = high[t] * highGain;
             float m = melody[t] * melodyGain;
+            float v = vocal[t] * vocalGain;
 
             signal[t] = difficulty switch
             {
-                DifficultyPreset.Easy => 1.45f * k + 0.45f * s + 0.15f * m,
-                DifficultyPreset.Normal => 1.35f * k + 1.15f * s + 0.35f * h + 0.65f * m,
-                DifficultyPreset.Hard => 1.25f * k + 1.10f * s + 0.95f * h + 0.90f * m,
-                _ => 1.35f * k + 1.15f * s + 0.65f * m
+                DifficultyPreset.Easy => 1.00f * k + 0.55f * s + 1.35f * v + 0.75f * m,
+                DifficultyPreset.Normal => 0.90f * k + 0.85f * s + 1.50f * v + 1.00f * m + 0.20f * h,
+                DifficultyPreset.Hard => 0.95f * k + 0.95f * s + 1.55f * v + 1.05f * m + 0.50f * h,
+                _ => 0.90f * k + 0.85f * s + 1.50f * v + 1.00f * m
             };
         }
         return signal;
@@ -406,6 +438,7 @@ public sealed class OnsetSelector
         float[] snare,
         float[] high,
         float[] melody,
+        float[] vocal,
         float maxKick,
         float maxPerc,
         float maxSig,
@@ -413,7 +446,8 @@ public sealed class OnsetSelector
         float kickGain,
         float snareGain,
         float highGain,
-        float melodyGain)
+        float melodyGain,
+        float vocalGain)
     {
         var snapped = new List<SnappedPeak>(rawCandidates.Count);
         const int div = 4; // Always evaluate 1/4-beat grid so 3-3-2 Funk/Pop syncopations snap cleanly!
@@ -525,7 +559,7 @@ public sealed class OnsetSelector
             float kBand = MaxNeighborhood(kick, frame, 1) * kickGain;
             float sBand = MaxNeighborhood(snare, frame, 1) * snareGain;
             float hBand = MaxNeighborhood(high, frame, 1) * highGain;
-            float mBand = MaxNeighborhood(melody, frame, 1) * melodyGain;
+            float mBand = System.Math.Max(MaxNeighborhood(melody, frame, 1) * melodyGain, MaxNeighborhood(vocal, frame, 1) * vocalGain);
 
             DominantBand band = ClassifyBand(kBand, sBand, hBand, mBand);
             int snappedFrame = System.Math.Clamp((int)System.Math.Round(finalTimeMs / frameDurationMs), 0, kick.Length - 1);
@@ -721,10 +755,12 @@ public sealed class OnsetSelector
         double durationMs,
         double frameDurationMs,
         float[] combinedPerc,
+        float[] vocal,
         float[] sustain,
         float[] macro2,
         float[] centroid,
-        float maxPerc)
+        float maxPerc,
+        float vocalGain)
     {
         var merged = new List<(bool IsSpinner, SnappedPeak? Peak, SpinnerCandidate? Spinner, double TimeMs)>(notes.Count + spinners.Count);
         foreach (SnappedPeak p in notes)
@@ -806,10 +842,13 @@ public sealed class OnsetSelector
 
             HitSoundFlags hitSound = MapHitSound(difficulty, p.Band, energy01, isPhraseStart, isChorusJump);
 
-            // Classify Slider vs Circle
+            // Classify Slider vs Circle:
+            // First try Sing-Along Vocal/Melody Slider Absorption — converts held syllables into expressive
+            // 1/2-beat or 1-beat sliders whose tail lands on the next background pulse (matching human osu! phrasing!).
             RawEventKind kind = RawEventKind.Circle;
             double sliderDurMs = 0.0;
             int repeats = 1;
+            int absorbedCount = 0;
 
             bool nextIsStreamStep = i + 1 < merged.Count && !merged[i + 1].IsSpinner && merged[i + 1].Peak!.Value.IsStreamStep;
             double nextTimeMs = i + 1 < merged.Count
@@ -819,7 +858,29 @@ public sealed class OnsetSelector
 
             if (!p.IsStreamStep && !(nextIsStreamStep && gapToNext < beatMs * 0.6))
             {
-                if (TryBuildSliderTiming(
+                if (TryAbsorbHeldPhraseSlider(
+                    merged,
+                    i,
+                    p,
+                    difficulty,
+                    beatMs,
+                    durationMs,
+                    frameDurationMs,
+                    vocal,
+                    sustain,
+                    vocalGain,
+                    consecutiveSliders,
+                    out double absDurMs,
+                    out int absRepeats,
+                    out int skipFollowing))
+                {
+                    kind = RawEventKind.Slider;
+                    sliderDurMs = absDurMs;
+                    repeats = absRepeats;
+                    absorbedCount = skipFollowing;
+                    consecutiveSliders++;
+                }
+                else if (TryBuildSliderTiming(
                     difficulty,
                     p.TimeMs,
                     gapToNext,
@@ -859,9 +920,148 @@ public sealed class OnsetSelector
                 hitSound,
                 p.IsStreamStep,
                 isPhraseStart));
+
+            if (absorbedCount > 0)
+                i += absorbedCount;
         }
 
         return events;
+    }
+
+    private static bool TryAbsorbHeldPhraseSlider(
+        List<(bool IsSpinner, SnappedPeak? Peak, SpinnerCandidate? Spinner, double TimeMs)> merged,
+        int index,
+        SnappedPeak current,
+        DifficultyPreset difficulty,
+        double beatMs,
+        double durationMs,
+        double frameDurationMs,
+        float[] vocal,
+        float[] sustain,
+        float vocalGain,
+        int consecutiveSliders,
+        out double sliderDurationMs,
+        out int repeats,
+        out int skipFollowing)
+    {
+        sliderDurationMs = 0.0;
+        repeats = 1;
+        skipFollowing = 0;
+
+        // Require genuine harmonic/vocal presence (pure percussive grooves like Funk kicks stay crisp circles!)
+        if (vocalGain <= 0f)
+            return false;
+
+        int maxConsec = difficulty == DifficultyPreset.Easy ? 3 : 4;
+        if (consecutiveSliders >= maxConsec)
+            return false;
+
+        if (index + 1 >= merged.Count || merged[index + 1].IsSpinner)
+            return false;
+
+        SnappedPeak next1 = merged[index + 1].Peak!.Value;
+        if (next1.IsStreamStep)
+            return false;
+
+        double dt1 = next1.TimeMs - current.TimeMs;
+        double minPostGap = difficulty switch
+        {
+            DifficultyPreset.Easy => System.Math.Max(beatMs * 0.45, 175.0),
+            DifficultyPreset.Normal => System.Math.Max(beatMs * 0.35, 130.0),
+            DifficultyPreset.Hard => System.Math.Max(beatMs * 0.25, 95.0),
+            _ => 130.0
+        };
+
+        float curVocal = MaxNeighborhood(vocal, current.Frame, 1) * vocalGain;
+        float next1Vocal = MaxNeighborhood(vocal, next1.Frame, 1) * vocalGain;
+
+        // Option A0 (Hard): crisp 1/2-beat or 1/4-beat slider absorbing a weak background 1/4-beat hi-hat under a held vocal
+        if (difficulty == DifficultyPreset.Hard && dt1 >= beatMs * 0.20 && dt1 <= beatMs * 0.30)
+        {
+            double afterNext1Time = index + 2 < merged.Count ? merged[index + 2].TimeMs : System.Math.Max(next1.TimeMs, durationMs - 60.0);
+            double spanToNext2 = afterNext1Time - current.TimeMs;
+            bool next1IsWeakBg = next1Vocal <= curVocal * 0.85f && next1.Strength <= current.Strength * 0.92f;
+            if (next1IsWeakBg)
+            {
+                if (spanToNext2 >= beatMs * 0.5 + minPostGap)
+                {
+                    float avgSust = AverageRange(sustain, current.TimeMs + 25.0, current.TimeMs + beatMs * 0.5, frameDurationMs);
+                    if (avgSust >= 0.22f)
+                    {
+                        sliderDurationMs = beatMs * 0.5;
+                        repeats = 1;
+                        skipFollowing = 1;
+                        return true;
+                    }
+                }
+                else if (beatMs >= 420.0 && spanToNext2 >= beatMs * 0.25 + minPostGap)
+                {
+                    float avgSust = AverageRange(sustain, current.TimeMs + 20.0, current.TimeMs + beatMs * 0.25, frameDurationMs);
+                    if (avgSust >= 0.20f)
+                    {
+                        sliderDurationMs = beatMs * 0.25;
+                        repeats = 1;
+                        skipFollowing = 1;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Option A: 1.0-beat held vocal slider absorbing a weaker 0.5-beat background tick (when next2 is >= 1.0 beat + postGap)
+        if (dt1 >= beatMs * 0.42 && dt1 <= beatMs * 0.58)
+        {
+            double afterNext1Time = index + 2 < merged.Count ? merged[index + 2].TimeMs : System.Math.Max(next1.TimeMs, durationMs - 60.0);
+            double spanToNext2 = afterNext1Time - current.TimeMs;
+
+            // Check 1.0-beat sustain slider first (e.g., held chorus note while drums tick underneath)
+            if (spanToNext2 >= beatMs + minPostGap)
+            {
+                float avgSust1 = AverageRange(sustain, current.TimeMs + 30.0, current.TimeMs + beatMs - 20.0, frameDurationMs);
+                bool next1NotStrongerSyllable = next1Vocal <= curVocal * 1.12f && next1.Strength <= current.Strength * 1.08f;
+                if (avgSust1 >= 0.26f && next1NotStrongerSyllable)
+                {
+                    sliderDurationMs = beatMs;
+                    repeats = 1;
+                    skipFollowing = 1;
+                    return true;
+                }
+            }
+
+            // Check 0.5-beat expressive vocal slider (head on current syllable, tail releases on next1, breathing gap to next2!)
+            if (difficulty != DifficultyPreset.Easy && spanToNext2 >= beatMs * 0.5 + minPostGap)
+            {
+                float avgSustHalf = AverageRange(sustain, current.TimeMs + 25.0, current.TimeMs + beatMs * 0.5, frameDurationMs);
+                bool next1IsTailOrBg = next1Vocal <= curVocal * 1.20f && next1.Strength <= current.Strength * 1.15f;
+                if (avgSustHalf >= 0.18f && next1IsTailOrBg)
+                {
+                    sliderDurationMs = beatMs * 0.5;
+                    repeats = 1;
+                    skipFollowing = 1;
+                    return true;
+                }
+            }
+        }
+
+        // Option B (Easy): 1.0-beat slider absorbing a weaker 1.0-beat background hit when next2 is >= 1.5 beats away
+        if (difficulty == DifficultyPreset.Easy && dt1 >= beatMs * 0.88 && dt1 <= beatMs * 1.12)
+        {
+            double afterNext1Time = index + 2 < merged.Count ? merged[index + 2].TimeMs : System.Math.Max(next1.TimeMs, durationMs - 60.0);
+            double spanToNext2 = afterNext1Time - current.TimeMs;
+            if (spanToNext2 >= beatMs + minPostGap)
+            {
+                float avgSust = AverageRange(sustain, current.TimeMs + 35.0, current.TimeMs + beatMs - 20.0, frameDurationMs);
+                if (avgSust >= 0.24f && next1Vocal <= curVocal * 1.15f)
+                {
+                    sliderDurationMs = beatMs;
+                    repeats = 1;
+                    skipFollowing = 1;
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static bool TryBuildSliderTiming(
@@ -883,36 +1083,36 @@ public sealed class OnsetSelector
 
         double minPostGapMs = difficulty switch
         {
-            DifficultyPreset.Easy => System.Math.Max(beatMs * 0.45, 180.0),
-            DifficultyPreset.Normal => System.Math.Max(beatMs * 0.40, 125.0),
-            DifficultyPreset.Hard => System.Math.Max(beatMs * 0.25, 90.0),
-            _ => 125.0
+            DifficultyPreset.Easy => System.Math.Max(beatMs * 0.45, 175.0),
+            DifficultyPreset.Normal => System.Math.Max(beatMs * 0.30, 115.0),
+            DifficultyPreset.Hard => System.Math.Max(beatMs * 0.22, 85.0),
+            _ => 115.0
         };
 
         double minTotalSpanMs = difficulty == DifficultyPreset.Easy ? beatMs : beatMs * 0.5;
         if (gapToNextMs < minTotalSpanMs + minPostGapMs)
             return false;
 
-        if (consecutiveSliders >= (difficulty == DifficultyPreset.Easy ? 2 : 3))
+        if (consecutiveSliders >= (difficulty == DifficultyPreset.Easy ? 3 : 4))
             return false;
 
         double evalEndMs = startMs + System.Math.Min(minTotalSpanMs, gapToNextMs - minPostGapMs);
-        float avgSustain = AverageRange(sustain, startMs + 30.0, evalEndMs, frameDurationMs);
-        float bodyPerc = AverageRange(combinedPerc, startMs + 55.0, evalEndMs - 35.0, frameDurationMs);
+        float avgSustain = AverageRange(sustain, startMs + 25.0, evalEndMs, frameDurationMs);
+        float bodyPerc = AverageRange(combinedPerc, startMs + 50.0, evalEndMs - 30.0, frameDurationMs);
 
         float sustainThreshold = difficulty switch
         {
-            DifficultyPreset.Easy => 0.30f,
-            DifficultyPreset.Normal => 0.25f,
-            DifficultyPreset.Hard => 0.20f,
-            _ => 0.22f
+            DifficultyPreset.Easy => 0.22f,
+            DifficultyPreset.Normal => 0.18f,
+            DifficultyPreset.Hard => 0.16f,
+            _ => 0.18f
         };
 
         if (avgSustain < sustainThreshold)
             return false;
 
-        float bodyPercCap = System.Math.Max(0.12f, 0.35f * maxPerc);
-        if (bodyPerc > bodyPercCap && avgSustain < 0.45f)
+        float bodyPercCap = System.Math.Max(0.14f, 0.45f * maxPerc);
+        if (bodyPerc > bodyPercCap && avgSustain < 0.36f)
             return false;
 
         double maxAvailableDur = gapToNextMs - minPostGapMs;

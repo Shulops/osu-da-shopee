@@ -99,6 +99,7 @@ public sealed class UserSettings
 
     public FpsCapMode FpsCap { get; set; } = FpsCapMode.Fps240;
     public DisplayMode DisplayMode { get; set; } = DisplayMode.BorderlessFullscreen;
+    public string ActiveSkinId { get; set; } = string.Empty;
 
     public float CursorSize
     {
@@ -145,6 +146,7 @@ public sealed class UserSettings
 
         if (!Enum.IsDefined(DisplayMode))
             DisplayMode = DisplayMode.BorderlessFullscreen;
+        ActiveSkinId = string.IsNullOrWhiteSpace(ActiveSkinId) ? string.Empty : Path.GetFileName(ActiveSkinId.Trim());
 
         MouseSensitivity = _mouseSensitivity;
         MasterVolume = _masterVolume;

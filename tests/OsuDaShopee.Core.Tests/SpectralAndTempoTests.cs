@@ -648,6 +648,47 @@ public class SpectralAndTempoTests
         Assert.True(sync34Count >= 40, $"Expected Normal to capture >= 40 3/4-beat Funk syncopations, got {sync34Count}");
     }
 
+    [Fact]
+    public void SpectralAnalyzer_VocalFlux_DetectsMelodicSyllableOnsets()
+    {
+        const double durationSec = 4.0;
+        var samples = new float[(int)(durationSec * SampleRate)];
+
+        // Synthesize 4 distinct vocal/lead-melody syllables switching pitch every 0.75s (523Hz -> 659Hz -> 784Hz -> 1046Hz)
+        double[] freqs = [523.25, 659.25, 783.99, 1046.50];
+        for (int s = 0; s < freqs.Length; s++)
+        {
+            int start = (int)((0.5 + s * 0.75) * SampleRate);
+            int len = (int)(0.65 * SampleRate);
+            for (int i = 0; i < len && start + i < samples.Length; i++)
+            {
+                double t = (double)i / SampleRate;
+                double env = (1.0 - System.Math.Exp(-t * 80.0)) * System.Math.Exp(-t * 1.2);
+                samples[start + i] += (float)(0.5 * env * (System.Math.Sin(2.0 * System.Math.PI * freqs[s] * t) + 0.4 * System.Math.Sin(4.0 * System.Math.PI * freqs[s] * t)));
+            }
+        }
+
+        var analyzer = new SpectralAnalyzer();
+        SpectralFeatures feat = analyzer.Analyze(samples, SampleRate);
+
+        Assert.Equal(feat.FrameCount, feat.VocalFlux.Length);
+        Assert.All(feat.VocalFlux, v => Assert.True(float.IsFinite(v) && v >= 0f));
+
+        // Each syllable onset should produce a clear VocalFlux spike > 3x mid-syllable steady state
+        double onsetPeakSum = 0.0;
+        double steadySum = 0.0;
+        for (int s = 0; s < freqs.Length; s++)
+        {
+            int onsetFrame = (int)System.Math.Round((500.0 + s * 750.0) / feat.FrameDurationMs);
+            int steadyFrame = (int)System.Math.Round((850.0 + s * 750.0) / feat.FrameDurationMs);
+            onsetPeakSum += MaxAround(feat.VocalFlux, onsetFrame, 4);
+            steadySum += MeanAround(feat.VocalFlux, steadyFrame, 3);
+        }
+
+        Assert.True(onsetPeakSum > 3.0 * System.Math.Max(steadySum, 1e-4),
+            $"Expected VocalFlux onset peaks ({onsetPeakSum:F3}) > 3x steady vocal sustain ({steadySum:F3}).");
+    }
+
     private static void AddSynthKick(float[] buf, int sr, double timeMs, float amp)
     {
         int startIdx = (int)System.Math.Round(timeMs * sr / 1000.0);

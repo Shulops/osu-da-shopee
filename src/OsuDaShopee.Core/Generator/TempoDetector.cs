@@ -1072,7 +1072,8 @@ public sealed class TempoDetector
             }
         }
 
-        return bestOffset;
+        // Subtle -3.5ms attack-lead compensation: balances instant percussive attacks with real vocal/mastered attack ramps.
+        return WrapPhase(bestOffset - 3.5, beatPeriodMs);
     }
 
     private static double[] BuildLocalPeriodCurve(

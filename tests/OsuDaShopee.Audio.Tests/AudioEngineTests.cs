@@ -722,4 +722,46 @@ public sealed class AudioEngineTests
                 Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void ProceduralHitsounds_LoadsNativeOsuSkinNames_WithNormalPriorityOverSoftAndLiveReload()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"ods-osu-skin-sfx-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            const int sr = 48000;
+            void WriteToneWav(string name, float freqHz, float durSec)
+            {
+                var samples = new float[(int)(sr * durSec)];
+                for (int i = 0; i < samples.Length; i++)
+                    samples[i] = 0.7f * MathF.Sin(2f * MathF.PI * freqHz * i / sr);
+                using var writer = new WaveFileWriter(Path.Combine(tempDir, name), WaveFormat.CreateIeeeFloatWaveFormat(sr, 1));
+                writer.WriteSamples(samples, 0, samples.Length);
+            }
+
+            // soft-hitnormal is 50ms, normal-hitnormal is 120ms -> normal-hitnormal MUST take priority!
+            WriteToneWav("soft-hitnormal.wav", 400f, 0.050f);
+            WriteToneWav("normal-hitnormal.wav", 800f, 0.120f);
+            WriteToneWav("normal-hitclap.wav", 1200f, 0.090f);
+
+            Dictionary<SoundEffectId, float[]> bank = ProceduralHitsounds.BuildAll(sr, tempDir);
+
+            // 120ms stereo @ 48kHz = ~11520 floats (> 9000, proving normal-hitnormal won over 50ms soft-hitnormal!)
+            Assert.True(bank[SoundEffectId.HitNormal].Length >= 9000,
+                $"Expected normal-hitnormal (120ms) to override soft-hitnormal (50ms), got {bank[SoundEffectId.HitNormal].Length} floats.");
+            Assert.True(bank[SoundEffectId.HitClap].Length >= 6000);
+
+            // Verify live skin reload works safely on AudioEngine without throwing
+            using var engine = new AudioEngine();
+            engine.ReloadSkinHitsounds(tempDir);
+            engine.ReloadSkinHitsounds(null);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

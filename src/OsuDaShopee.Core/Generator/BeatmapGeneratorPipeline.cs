@@ -16,7 +16,7 @@ public sealed record BeatmapGenerationResult(
 /// </summary>
 public sealed class BeatmapGeneratorPipeline
 {
-    public const int CurrentGeneratorVersion = 2;
+    public const int CurrentGeneratorVersion = 3;
 
     private readonly SpectralAnalyzer _spectralAnalyzer = new();
     private readonly TempoDetector _tempoDetector = new();

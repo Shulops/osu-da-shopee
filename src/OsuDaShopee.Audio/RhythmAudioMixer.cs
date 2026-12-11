@@ -65,6 +65,16 @@ public sealed class RhythmAudioMixer : ISampleProvider
         InitSpectrumTables();
     }
 
+    public void ReplaceHitsoundBank(Dictionary<SoundEffectId, float[]> hitsounds)
+    {
+        ArgumentNullException.ThrowIfNull(hitsounds);
+        foreach (SoundEffectId id in Enum.GetValues<SoundEffectId>())
+        {
+            if (hitsounds.TryGetValue(id, out float[]? data) && data is { Length: >= 2 })
+                Volatile.Write(ref _hitsoundBuffers[(int)id], data);
+        }
+    }
+
     public WaveFormat WaveFormat { get; }
 
     public long MixedMusicFrames

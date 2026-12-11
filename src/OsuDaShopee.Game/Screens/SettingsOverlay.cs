@@ -1,6 +1,7 @@
 using System.Numerics;
 using OsuDaShopee.Audio;
 using OsuDaShopee.Core.Settings;
+using OsuDaShopee.Core.Skins;
 using OsuDaShopee.Core.Storage;
 using OsuDaShopee.Game.Platform;
 using OsuDaShopee.Game.Rendering;
@@ -32,6 +33,7 @@ public sealed class SettingsOverlay : IGameScreen
     private readonly SliderRenderer _sliders;
     private readonly Action<FpsCapMode> _applyFpsCap;
     private readonly Action<DisplayMode>? _applyDisplayMode;
+    private readonly OsuSkinManager? _skins;
     private readonly Action _onClose;
 
     private SettingsTab _activeTab = SettingsTab.Visual;
@@ -41,6 +43,9 @@ public sealed class SettingsOverlay : IGameScreen
     private double _openAnimSec;
     private bool _justOpened;
     private bool _settingsDirty;
+    private bool _pendingImportSkinDialog;
+    private string _skinStatusMsg = string.Empty;
+    private float _skinStatusTimerSec;
 
     private bool _beatTestActive;
     private double _beatTestClockMs;
@@ -56,7 +61,8 @@ public sealed class SettingsOverlay : IGameScreen
         SliderRenderer sliders,
         Action<FpsCapMode> applyFpsCap,
         Action onClose,
-        Action<DisplayMode>? applyDisplayMode = null)
+        Action<DisplayMode>? applyDisplayMode = null,
+        OsuSkinManager? skins = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(store);
@@ -75,6 +81,7 @@ public sealed class SettingsOverlay : IGameScreen
         _sliders = sliders;
         _applyFpsCap = applyFpsCap;
         _applyDisplayMode = applyDisplayMode;
+        _skins = skins;
         _onClose = onClose;
     }
 
@@ -91,6 +98,8 @@ public sealed class SettingsOverlay : IGameScreen
         _beatRingFlash01 = 0f;
         _justOpened = true;
         _settingsDirty = false;
+        _pendingImportSkinDialog = false;
+        _skins?.RefreshInstalledSkins();
     }
 
     public void OnExit()
@@ -106,6 +115,15 @@ public sealed class SettingsOverlay : IGameScreen
     {
         double safeDt = double.IsFinite(dtSec) && dtSec > 0.0 ? Math.Min(dtSec, 0.05) : 0.0;
         _openAnimSec += safeDt;
+
+        if (_skinStatusTimerSec > 0f)
+            _skinStatusTimerSec = MathF.Max(0f, _skinStatusTimerSec - (float)safeDt);
+
+        if (_pendingImportSkinDialog)
+        {
+            _pendingImportSkinDialog = false;
+            RunImportSkinDialog();
+        }
 
         if (_beatRingFlash01 > 0f)
             _beatRingFlash01 = MathF.Max(0f, _beatRingFlash01 - (float)(safeDt * 4.5));
@@ -442,7 +460,127 @@ public sealed class SettingsOverlay : IGameScreen
 
         y += dispBtnH + 22f;
 
-        // 5. No-Fail toggle
+        // 5. Native osu! Skin (.osk / folder) selector + Import button
+        if (_skins is not null)
+        {
+            _fonts.DrawText("Skin do osu! (formato nativo .osk ou pasta com skin.ini)", new Vector2(x + 4f, y), 15, UiTheme.WithAlpha(theme.TextMuted, alpha), bold: true);
+            y += 26f;
+
+            float arrowW = 42f;
+            float importW = 166f;
+            float nameBoxW = MathF.Max(140f, width - arrowW * 2f - importW - gap * 3f);
+            float skinRowH = 44f;
+
+            IReadOnlyList<InstalledSkinInfo> installed = _skins.InstalledSkins;
+            int totalChoices = installed.Count + 1; // index 0 = default theme skin
+            int currentIdx = 0;
+            if (!string.IsNullOrWhiteSpace(_settings.ActiveSkinId))
+            {
+                for (int s = 0; s < installed.Count; s++)
+                {
+                    if (string.Equals(installed[s].SkinId, _settings.ActiveSkinId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        currentIdx = s + 1;
+                        break;
+                    }
+                }
+            }
+
+            if (UiPrimitives.DrawButton(
+                    new Rectangle(x, y, arrowW, skinRowH),
+                    "<",
+                    _fonts,
+                    theme,
+                    isPrimary: false,
+                    isSelected: false,
+                    audio: _audio,
+                    fontSize: 16,
+                    alpha: alpha,
+                    enabled: totalChoices > 1,
+                    interactable: interactable))
+            {
+                int prevIdx = (currentIdx - 1 + totalChoices) % totalChoices;
+                string newId = prevIdx == 0 ? string.Empty : installed[prevIdx - 1].SkinId;
+                _settings.ActiveSkinId = newId;
+                _skins.ActivateSkin(newId);
+                changed = true;
+            }
+
+            Rectangle nameRect = new(x + arrowW + gap, y, nameBoxW, skinRowH);
+            float nameRound = UiPrimitives.ComputeRoundness(nameRect, 10f);
+            Raylib.DrawRectangleRounded(nameRect, nameRound, 8, UiTheme.WithAlpha(theme.PanelFill, alpha));
+            Raylib.DrawRectangleRoundedLinesEx(nameRect, nameRound, 8, 1.2f, UiTheme.WithAlpha(_skins.HasActiveCustomSkin ? theme.PrimaryAccent : theme.PanelBorder, alpha));
+
+            string skinLabel = _fonts.TruncateWithEllipsis(_skins.ActiveDisplayName, 15, nameRect.Width - 20f, bold: true);
+            _fonts.DrawTextCentered(
+                skinLabel,
+                new Vector2(nameRect.X + nameRect.Width * 0.5f, nameRect.Y + nameRect.Height * 0.5f),
+                15,
+                UiTheme.WithAlpha(theme.TextPrimary, alpha),
+                bold: true);
+
+            if (UiPrimitives.DrawButton(
+                    new Rectangle(nameRect.X + nameRect.Width + gap, y, arrowW, skinRowH),
+                    ">",
+                    _fonts,
+                    theme,
+                    isPrimary: false,
+                    isSelected: false,
+                    audio: _audio,
+                    fontSize: 16,
+                    alpha: alpha,
+                    enabled: totalChoices > 1,
+                    interactable: interactable))
+            {
+                int nextIdx = (currentIdx + 1) % totalChoices;
+                string newId = nextIdx == 0 ? string.Empty : installed[nextIdx - 1].SkinId;
+                _settings.ActiveSkinId = newId;
+                _skins.ActivateSkin(newId);
+                changed = true;
+            }
+
+            if (UiPrimitives.DrawButton(
+                    new Rectangle(x + width - importW, y, importW, skinRowH),
+                    "+ Importar .osk",
+                    _fonts,
+                    theme,
+                    isPrimary: false,
+                    isSelected: false,
+                    accentOverride: theme.SecondaryAccent,
+                    audio: _audio,
+                    fontSize: 14,
+                    alpha: alpha,
+                    interactable: interactable))
+            {
+                _pendingImportSkinDialog = true;
+            }
+
+            y += skinRowH + 8f;
+            if (_skinStatusTimerSec > 0f && !string.IsNullOrWhiteSpace(_skinStatusMsg))
+            {
+                _fonts.DrawText(
+                    _fonts.TruncateWithEllipsis(_skinStatusMsg, 13, width - 8f),
+                    new Vector2(x + 4f, y),
+                    13,
+                    UiTheme.WithAlpha(theme.PrimaryAccent, alpha),
+                    bold: true);
+            }
+            else
+            {
+                string skinHint = installed.Count == 0
+                    ? "Dica: arraste qualquer arquivo .osk na tela inicial ou clique em '+ Importar .osk'."
+                    : $"{installed.Count} skin(s) instalada(s) em ./Skins/ • Hitsounds e sprites trocam na hora.";
+                _fonts.DrawText(
+                    _fonts.TruncateWithEllipsis(skinHint, 12, width - 8f),
+                    new Vector2(x + 4f, y),
+                    12,
+                    UiTheme.WithAlpha(theme.TextMuted, alpha));
+            }
+
+            y += 28f;
+        }
+
+        // 6. No-Fail toggle
         bool newNoFail = UiPrimitives.DrawToggle(
             new Rectangle(x, y, width, 46f),
             "Modo No-Fail (impede falha por HP zerado)",
@@ -546,12 +684,22 @@ public sealed class SettingsOverlay : IGameScreen
             changed = true;
         }
 
-        // Live cursor size preview badge
+        // Live cursor size preview badge (reflects active osu! skin cursor if loaded)
         Vector2 previewCenter = new(x + width - 32f, y + 28f);
-        float previewR = 11.5f * _settings.CursorSize;
-        Raylib.DrawCircleV(previewCenter, MathF.Min(26f, previewR * 0.96f), UiTheme.WithAlpha(theme.PrimaryAccent, 0.92f * alpha));
-        Raylib.DrawCircleV(previewCenter, MathF.Min(20f, previewR * 0.72f), UiTheme.WithAlpha(theme.CursorCore, alpha));
-        Raylib.DrawCircleV(previewCenter, MathF.Min(9f, previewR * 0.28f), UiTheme.WithAlpha(theme.SecondaryAccent, alpha));
+        if (_skins?.Cursor is SkinSprite previewCursor && previewCursor.IsLoaded)
+        {
+            float baseScale = _settings.CursorSize * 0.56f;
+            float pw = MathF.Min(50f, previewCursor.LogicalWidth * baseScale);
+            float ph = MathF.Min(50f, previewCursor.LogicalHeight * baseScale);
+            _skins.DrawSpriteCentered(previewCursor, previewCenter, pw, ph, 0f, UiTheme.WithAlpha(Color.White, alpha));
+        }
+        else
+        {
+            float previewR = 11.5f * _settings.CursorSize;
+            Raylib.DrawCircleV(previewCenter, MathF.Min(26f, previewR * 0.96f), UiTheme.WithAlpha(theme.PrimaryAccent, 0.92f * alpha));
+            Raylib.DrawCircleV(previewCenter, MathF.Min(20f, previewR * 0.72f), UiTheme.WithAlpha(theme.CursorCore, alpha));
+            Raylib.DrawCircleV(previewCenter, MathF.Min(9f, previewR * 0.28f), UiTheme.WithAlpha(theme.SecondaryAccent, alpha));
+        }
 
         y += 58f;
 
@@ -856,6 +1004,32 @@ public sealed class SettingsOverlay : IGameScreen
             _beatTestActive = false;
     }
 
+    private void RunImportSkinDialog()
+    {
+        if (_skins is null)
+            return;
+
+        string? path = NativeFileDialog.OpenSkinFileDialog();
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+
+        try
+        {
+            InstalledSkinInfo imported = _skins.ImportAndActivate(path);
+            _settings.ActiveSkinId = imported.SkinId;
+            _settingsDirty = true;
+            SaveSettingsSafe();
+            _audio.Mixer.TriggerHitsound(SoundEffectId.HitNormal);
+            _skinStatusMsg = $"Skin '{imported.DisplayName}' importada e ativada!";
+            _skinStatusTimerSec = 5.0f;
+        }
+        catch (Exception ex)
+        {
+            _skinStatusMsg = $"Erro ao importar skin: {ex.Message}";
+            _skinStatusTimerSec = 5.0f;
+        }
+    }
+
     private void SaveSettingsSafe()
     {
         _settingsDirty = false;
@@ -871,7 +1045,7 @@ public sealed class SettingsOverlay : IGameScreen
 
     private static float GetTabContentHeight(SettingsTab tab) => tab switch
     {
-        SettingsTab.Visual => 440f,
+        SettingsTab.Visual => 555f,
         SettingsTab.Controls => 410f,
         SettingsTab.Audio => 375f,
         _ => 380f

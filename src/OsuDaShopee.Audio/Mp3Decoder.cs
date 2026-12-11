@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using NAudio.Wave;
+using NVorbis;
 using OsuDaShopee.Core.Beatmaps;
 
 namespace OsuDaShopee.Audio;
@@ -155,13 +156,31 @@ public static partial class Mp3Decoder
 
     private static float[] DecodeAudioToStereo(string filePath, int targetSampleRate)
     {
+        string ext = Path.GetExtension(filePath);
+        if (ext.Equals(".ogg", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                return DecodeVorbisToStereo(filePath, targetSampleRate);
+            }
+            catch (Exception oggEx)
+            {
+                throw new Mp3DecodeException($"Failed to decode OGG audio file '{filePath}': {oggEx.Message}", oggEx);
+            }
+        }
+
+        bool isMp3 = ext.Equals(".mp3", StringComparison.OrdinalIgnoreCase);
+
         Exception? mfError = null;
         try
         {
             using var mfReader = new MediaFoundationReader(
                 filePath,
                 new MediaFoundationReader.MediaFoundationReaderSettings { RequestFloatOutput = true });
-            return AudioResampler.DrainToStereo(mfReader.ToSampleProvider(), targetSampleRate);
+            float[] stereo = AudioResampler.DrainToStereo(mfReader.ToSampleProvider(), targetSampleRate);
+            if (isMp3)
+                stereo = TrimMp3DecoderPrimingDelay(stereo, targetSampleRate, filePath, usedMediaFoundation: true);
+            return stereo;
         }
         catch (Exception ex)
         {
@@ -171,14 +190,133 @@ public static partial class Mp3Decoder
         try
         {
             using var mp3Reader = new Mp3FileReader(filePath);
-            return AudioResampler.DrainToStereo(mp3Reader.ToSampleProvider(), targetSampleRate);
+            float[] stereo = AudioResampler.DrainToStereo(mp3Reader.ToSampleProvider(), targetSampleRate);
+            if (isMp3)
+                stereo = TrimMp3DecoderPrimingDelay(stereo, targetSampleRate, filePath, usedMediaFoundation: false);
+            return stereo;
         }
         catch (Exception mp3Ex)
         {
-            throw new Mp3DecodeException(
-                $"Failed to decode MP3 file '{filePath}': {mp3Ex.Message}",
-                mfError is not null ? new AggregateException(mfError, mp3Ex) : mp3Ex);
+            // Some osu! .osz packs store Ogg Vorbis streams inside a file named .mp3 — try NVorbis as last resort.
+            try
+            {
+                return DecodeVorbisToStereo(filePath, targetSampleRate);
+            }
+            catch
+            {
+                throw new Mp3DecodeException(
+                    $"Failed to decode audio file '{filePath}': {mp3Ex.Message}",
+                    mfError is not null ? new AggregateException(mfError, mp3Ex) : mp3Ex);
+            }
         }
+    }
+
+    /// <summary>
+    /// Windows MediaFoundationReader emits the LAME Xing/Info metadata frame (~26.1ms) plus MP3 encoder/MDCT
+    /// priming delay (~25ms), shifting MP3 playback ~46-52ms late compared to osu!/BASS and OGG Vorbis.
+    /// Trimming this known priming delay keeps imported .osz MP3 maps and generated beatmaps dead-on synced.
+    /// </summary>
+    private static float[] TrimMp3DecoderPrimingDelay(
+        float[] stereoPcm,
+        int targetSampleRate,
+        string filePath,
+        bool usedMediaFoundation)
+    {
+        int totalFrames = stereoPcm.Length / 2;
+        if (totalFrames < targetSampleRate / 4) // Keep very short clips (< 250ms) untouched
+            return stereoPcm;
+
+        double delayMs = EstimateMp3PrimingDelayMs(filePath, usedMediaFoundation);
+        int trimFrames = (int)Math.Round(delayMs * targetSampleRate / 1000.0);
+        int maxTrimFrames = totalFrames / 5;
+        trimFrames = Math.Clamp(trimFrames, 0, maxTrimFrames);
+
+        if (trimFrames <= 0)
+            return stereoPcm;
+
+        int remainFloats = (totalFrames - trimFrames) * 2;
+        var trimmed = new float[remainFloats];
+        Array.Copy(stereoPcm, trimFrames * 2, trimmed, 0, remainFloats);
+        return trimmed;
+    }
+
+    private static double EstimateMp3PrimingDelayMs(string filePath, bool usedMediaFoundation)
+    {
+        bool hasXingOrInfo = false;
+        int lameEncDelaySamples = -1;
+
+        try
+        {
+            byte[] header = new byte[16384];
+            int read;
+            using (var fs = File.OpenRead(filePath))
+                read = fs.Read(header, 0, header.Length);
+
+            int scanLimit = read - 4;
+            for (int i = 0; i < scanLimit; i++)
+            {
+                bool isXing = header[i] == (byte)'X' && header[i + 1] == (byte)'i' && header[i + 2] == (byte)'n' && header[i + 3] == (byte)'g';
+                bool isInfo = header[i] == (byte)'I' && header[i + 1] == (byte)'n' && header[i + 2] == (byte)'f' && header[i + 3] == (byte)'o';
+                if (!isXing && !isInfo)
+                    continue;
+
+                hasXingOrInfo = true;
+                int lameLimit = Math.Min(read - 24, i + 180);
+                for (int j = i; j < lameLimit; j++)
+                {
+                    if (header[j] == (byte)'L' && header[j + 1] == (byte)'A' && header[j + 2] == (byte)'M' && header[j + 3] == (byte)'E')
+                    {
+                        int b0 = header[j + 21];
+                        int b1 = header[j + 22];
+                        int encDelay = (b0 << 4) | (b1 >> 4);
+                        if (encDelay is >= 0 and <= 2880)
+                            lameEncDelaySamples = encDelay;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        catch
+        {
+            // Fall back to standard MP3 delay estimate below.
+        }
+
+        // MediaFoundation outputs ~14.15ms more leading delay than Mp3FileReader on Xing/LAME MP3s.
+        double encSamples = lameEncDelaySamples >= 0 ? lameEncDelaySamples : 576.0;
+        if (usedMediaFoundation)
+        {
+            double totalSamples = (hasXingOrInfo ? 1152.0 : 0.0) + encSamples + 529.0;
+            return Math.Clamp(totalSamples * 1000.0 / 44100.0, 22.0, 56.0);
+        }
+        else
+        {
+            double totalSamples = (hasXingOrInfo ? 528.0 : 0.0) + encSamples + 529.0;
+            return Math.Clamp(totalSamples * 1000.0 / 44100.0, 14.0, 42.0);
+        }
+    }
+
+    internal static float[] DecodeVorbisToStereo(string filePath, int targetSampleRate)
+    {
+        using var vorbis = new VorbisReader(filePath);
+        var provider = new VorbisSampleProvider(vorbis);
+        return AudioResampler.DrainToStereo(provider, targetSampleRate);
+    }
+
+    private sealed class VorbisSampleProvider : NAudio.Wave.ISampleProvider
+    {
+        private readonly VorbisReader _reader;
+        public WaveFormat WaveFormat { get; }
+
+        public VorbisSampleProvider(VorbisReader reader)
+        {
+            _reader = reader;
+            WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(reader.SampleRate, reader.Channels);
+        }
+
+        public int Read(float[] buffer, int offset, int count) => _reader.ReadSamples(buffer, offset, count);
+
+        public int Read(Span<float> buffer) => _reader.ReadSamples(buffer);
     }
 
     private static float[] DownmixStereoToMono(ReadOnlySpan<float> stereo)

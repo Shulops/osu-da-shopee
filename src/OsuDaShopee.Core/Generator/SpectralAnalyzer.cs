@@ -14,6 +14,7 @@ public sealed class SpectralFeatures
     public float[] SnareFlux { get; init; } = Array.Empty<float>();
     public float[] HighFlux { get; init; } = Array.Empty<float>();
     public float[] MelodyFlux { get; init; } = Array.Empty<float>();
+    public float[] VocalFlux { get; init; } = Array.Empty<float>();
     public float[] CombinedPercussiveNovelty { get; init; } = Array.Empty<float>();
     public float[] HarmonicCentroidHz { get; init; } = Array.Empty<float>();
     public float[] HarmonicSustain { get; init; } = Array.Empty<float>();
@@ -77,6 +78,7 @@ public sealed class SpectralAnalyzer
         float[] snareFlux = new float[frameCount];
         float[] highFlux = new float[frameCount];
         float[] melodyFlux = new float[frameCount];
+        float[] vocalFlux = new float[frameCount];
         float[] combinedNovelty = new float[frameCount];
         float[] harmonicCentroidHz = new float[frameCount];
         float[] rawHarmonicEnergy = new float[frameCount];
@@ -93,6 +95,7 @@ public sealed class SpectralAnalyzer
             snareFlux,
             highFlux,
             melodyFlux,
+            vocalFlux,
             combinedNovelty,
             harmonicCentroidHz,
             rawHarmonicEnergy);
@@ -117,6 +120,7 @@ public sealed class SpectralAnalyzer
             SnareFlux = snareFlux,
             HighFlux = highFlux,
             MelodyFlux = melodyFlux,
+            VocalFlux = vocalFlux,
             CombinedPercussiveNovelty = combinedNovelty,
             HarmonicCentroidHz = harmonicCentroidHz,
             HarmonicSustain = harmonicSustain,
@@ -182,6 +186,7 @@ public sealed class SpectralAnalyzer
         float[] snareFlux,
         float[] highFlux,
         float[] melodyFlux,
+        float[] vocalFlux,
         float[] combinedNovelty,
         float[] harmonicCentroidHz,
         float[] rawHarmonicEnergy)
@@ -199,6 +204,7 @@ public sealed class SpectralAnalyzer
                 snareFlux,
                 highFlux,
                 melodyFlux,
+                vocalFlux,
                 combinedNovelty,
                 harmonicCentroidHz,
                 rawHarmonicEnergy);
@@ -218,6 +224,7 @@ public sealed class SpectralAnalyzer
                 snareFlux,
                 highFlux,
                 melodyFlux,
+                vocalFlux,
                 combinedNovelty,
                 harmonicCentroidHz,
                 rawHarmonicEnergy));
@@ -234,6 +241,7 @@ public sealed class SpectralAnalyzer
         float[] snareFlux,
         float[] highFlux,
         float[] melodyFlux,
+        float[] vocalFlux,
         float[] combinedNovelty,
         float[] harmonicCentroidHz,
         float[] rawHarmonicEnergy)
@@ -264,6 +272,24 @@ public sealed class SpectralAnalyzer
                 highFlux[t] = high;
                 melodyFlux[t] = melody;
                 combinedNovelty[t] = 1.4f * kick + 1.0f * snare + 0.4f * high;
+
+                // Fast vocal & lead-melody syllable flux (300-3500 Hz, 2-frame ~23ms delta weighted by tonal prominence)
+                // Captures sung syllable attacks & melodic pitch steps without 200ms HPSS smearing.
+                int prevRow = System.Math.Max(0, t - 2) * BinCount;
+                int currRow = t * BinCount;
+                float vSum = 0f;
+                for (int f = bands.VocalStart; f <= bands.VocalEnd; f++)
+                {
+                    float diff = logSpectrogram[currRow + f] - logSpectrogram[prevRow + f];
+                    if (diff > 0f)
+                    {
+                        float h = currHarmonic[f];
+                        float p = currPercussive[f];
+                        float tonalWeight = h / (h + 0.65f * p + 1e-6f);
+                        vSum += diff * tonalWeight;
+                    }
+                }
+                vocalFlux[t] = vSum;
             }
 
             float harmEnergy = 0f;
@@ -467,7 +493,10 @@ public sealed class SpectralAnalyzer
         int melodyStart = System.Math.Clamp((int)System.Math.Ceiling(200.0 * FftSize / sampleRate), 1, BinCount - 1);
         int melodyEnd = System.Math.Clamp((int)System.Math.Floor(3500.0 * FftSize / sampleRate), melodyStart - 1, BinCount - 1);
 
-        return new BandBounds(kickStart, kickEnd, snareStart, snareEnd, highStart, highEnd, melodyStart, melodyEnd);
+        int vocalStart = System.Math.Clamp((int)System.Math.Ceiling(300.0 * FftSize / sampleRate), 1, BinCount - 1);
+        int vocalEnd = System.Math.Clamp((int)System.Math.Floor(3500.0 * FftSize / sampleRate), vocalStart - 1, BinCount - 1);
+
+        return new BandBounds(kickStart, kickEnd, snareStart, snareEnd, highStart, highEnd, melodyStart, melodyEnd, vocalStart, vocalEnd);
     }
 
     private static float[] BuildHannWindow()
@@ -496,6 +525,7 @@ public sealed class SpectralAnalyzer
             SnareFlux = new float[frameCount],
             HighFlux = new float[frameCount],
             MelodyFlux = new float[frameCount],
+            VocalFlux = new float[frameCount],
             CombinedPercussiveNovelty = new float[frameCount],
             HarmonicCentroidHz = centroids,
             HarmonicSustain = new float[frameCount],
@@ -513,5 +543,7 @@ public sealed class SpectralAnalyzer
         int HighStart,
         int HighEnd,
         int MelodyStart,
-        int MelodyEnd);
+        int MelodyEnd,
+        int VocalStart,
+        int VocalEnd);
 }

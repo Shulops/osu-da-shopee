@@ -11,7 +11,8 @@ namespace OsuDaShopee.Game.Rendering;
 public sealed class FontManager : IDisposable
 {
     public const int AtlasSize = 4096;
-    private const int GlyphPadding = 1;
+    private const int RasterScale = 2; // 2x HiDPI atlas (backed by 4x SSAA) -> silky hardware bilinear downsampling
+    private const int GlyphPadding = 3;
     private const int MinFontSize = 8;
     private const int MaxFontSize = 160;
 
@@ -46,7 +47,9 @@ public sealed class FontManager : IDisposable
         (float ascent, _, float lineHeight) = _fallbackChain.GetVerticalMetrics(size, bold);
 
         float penX = pos.X;
-        float baselineY = pos.Y + ascent;
+        float baselineY = MathF.Round(pos.Y + ascent);
+        int prevCodepoint = -1;
+        const float invScale = 1f / RasterScale;
 
         foreach (Rune rune in text.EnumerateRunes())
         {
@@ -56,23 +59,28 @@ public sealed class FontManager : IDisposable
             if (rune.Value == '\n')
             {
                 penX = pos.X;
-                baselineY += lineHeight;
+                baselineY = MathF.Round(baselineY + lineHeight);
+                prevCodepoint = -1;
                 continue;
             }
+
+            if (prevCodepoint >= 0)
+                penX += _fallbackChain.GetKerningAdvance(prevCodepoint, rune.Value, size, bold);
 
             CachedGlyph glyph = GetOrUploadGlyph(rune.Value, size, bold);
             if (glyph.Width > 0 && glyph.Height > 0)
             {
                 Rectangle src = new(glyph.AtlasX, glyph.AtlasY, glyph.Width, glyph.Height);
                 Rectangle dst = new(
-                    MathF.Round(penX + glyph.OffsetX),
-                    MathF.Round(baselineY + glyph.OffsetY),
-                    glyph.Width,
-                    glyph.Height);
+                    penX + glyph.OffsetX * invScale,
+                    baselineY + glyph.OffsetY * invScale,
+                    glyph.Width * invScale,
+                    glyph.Height * invScale);
                 Raylib.DrawTexturePro(_atlasTexture, src, dst, Vector2.Zero, 0f, color);
             }
 
             penX += glyph.AdvanceWidth;
+            prevCodepoint = rune.Value;
         }
     }
 
@@ -112,6 +120,7 @@ public sealed class FontManager : IDisposable
         float maxLineWidth = 0f;
         float currentWidth = 0f;
         int lineCount = 1;
+        int prevCodepoint = -1;
 
         foreach (Rune rune in text.EnumerateRunes())
         {
@@ -124,10 +133,15 @@ public sealed class FontManager : IDisposable
                     maxLineWidth = currentWidth;
                 currentWidth = 0f;
                 lineCount++;
+                prevCodepoint = -1;
                 continue;
             }
 
+            if (prevCodepoint >= 0)
+                currentWidth += _fallbackChain.GetKerningAdvance(prevCodepoint, rune.Value, size, bold);
+
             currentWidth += MeasureRuneAdvance(rune.Value, size, bold);
+            prevCodepoint = rune.Value;
         }
 
         if (currentWidth > maxLineWidth)
@@ -154,18 +168,21 @@ public sealed class FontManager : IDisposable
         float limit = maxWidth - ellipsisWidth;
         float acc = 0f;
         int safeUtf16Length = 0;
+        int prevCodepoint = -1;
 
         foreach (Rune rune in text.EnumerateRunes())
         {
             if (rune.Value == '\r' || rune.Value == '\n')
                 break;
 
-            float adv = MeasureRuneAdvance(rune.Value, size, bold);
+            float kern = prevCodepoint >= 0 ? _fallbackChain.GetKerningAdvance(prevCodepoint, rune.Value, size, bold) : 0f;
+            float adv = kern + MeasureRuneAdvance(rune.Value, size, bold);
             if (acc + adv > limit)
                 break;
 
             acc += adv;
             safeUtf16Length += rune.Utf16SequenceLength;
+            prevCodepoint = rune.Value;
         }
 
         return string.Concat(text.AsSpan(0, safeUtf16Length), ellipsis);
@@ -203,7 +220,7 @@ public sealed class FontManager : IDisposable
             return cached;
 
         int resolved = ResolveCodepointWithFallback(codepoint, bold);
-        GlyphBitmap? bmp = resolved >= 0 ? _fallbackChain.RasterizeGlyph(resolved, size, bold) : null;
+        GlyphBitmap? bmp = resolved >= 0 ? _fallbackChain.RasterizeGlyph(resolved, size, bold, RasterScale) : null;
         if (bmp is null)
         {
             var fallback = new CachedGlyph(0, 0, 0, 0, 0, 0, size * 0.5f);
@@ -305,7 +322,7 @@ public sealed class FontManager : IDisposable
         Image blank = Raylib.GenImageColor(AtlasSize, AtlasSize, new Color(255, 255, 255, 0));
         Texture2D tex = Raylib.LoadTextureFromImage(blank);
         Raylib.UnloadImage(blank);
-        Raylib.SetTextureFilter(tex, TextureFilter.Point);
+        Raylib.SetTextureFilter(tex, TextureFilter.Bilinear);
         Raylib.SetTextureWrap(tex, TextureWrap.Clamp);
         return tex;
     }

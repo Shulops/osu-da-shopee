@@ -51,6 +51,7 @@ public sealed class GameplayScreen : IGameScreen
     private readonly CursorTrailRenderer _cursorTrail;
     private readonly InputManager _input;
     private readonly ScreenManager _screens;
+    private readonly OsuSkinManager? _skin;
 
     private readonly PauseOverlay _pauseOverlay;
     private readonly FailOverlay _failOverlay;
@@ -134,7 +135,8 @@ public sealed class GameplayScreen : IGameScreen
         SliderRenderer sliders,
         CursorTrailRenderer cursorTrail,
         InputManager input,
-        ScreenManager screens)
+        ScreenManager screens,
+        OsuSkinManager? skin = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(audio);
@@ -157,6 +159,7 @@ public sealed class GameplayScreen : IGameScreen
         _cursorTrail = cursorTrail;
         _input = input;
         _screens = screens;
+        _skin = skin;
 
         _pauseOverlay = new PauseOverlay(themes, fonts, audio, settings);
         _failOverlay = new FailOverlay(themes, fonts, audio);
@@ -350,12 +353,18 @@ public sealed class GameplayScreen : IGameScreen
         // 6. Custom gameplay cursor (when not paused/failed) or modal overlays
         if (!_isPaused && !_isFailed)
         {
+            bool anyDown = _input.GetChannel((InputChannelId)0).IsDown
+                || _input.GetChannel((InputChannelId)1).IsDown
+                || _input.GetChannel((InputChannelId)2).IsDown
+                || _input.GetChannel((InputChannelId)3).IsDown;
             _cursorTrail.Draw(
                 _input.VirtualCursorScreenPos,
                 _bgTimeSec,
                 _settings.CursorSize,
                 _settings.CursorTrailEnabled,
-                theme);
+                theme,
+                _skin,
+                anyDown);
         }
         else if (_isPaused)
         {
@@ -720,12 +729,16 @@ public sealed class GameplayScreen : IGameScreen
         float screenRadius = _playfield.ScaleLength(_circleRadius) * hitScale;
         Color comboColor = state.IsCompleted && state.FinalJudgment == HitJudgment.Miss
             ? (theme.IsLightMode ? new Color(185, 28, 28, 255) : new Color(225, 29, 72, 255))
-            : theme.GetComboColor(circle.ComboColorIndex);
+            : (_skin is not null ? _skin.GetComboColor(circle.ComboColorIndex, theme) : theme.GetComboColor(circle.ComboColorIndex));
 
-        DrawSdfHitCircle(screenPos, screenRadius, comboColor, fadeAlpha, theme);
-
-        if (!state.IsCompleted || state.FinalJudgment != HitJudgment.Miss)
-            DrawComboNumber(screenPos, screenRadius, circle.ComboNumber, fadeAlpha, theme);
+        DrawHitCircleWithNumber(
+            screenPos,
+            screenRadius,
+            comboColor,
+            circle.ComboNumber,
+            drawNumber: !state.IsCompleted || state.FinalJudgment != HitJudgment.Miss,
+            fadeAlpha,
+            theme);
 
         if (!state.IsCompleted && tMs <= circle.StartTimeMs + _w50)
             DrawApproachCircle(screenPos, circle.StartTimeMs, tMs, comboColor, fadeAlpha, theme);
@@ -737,10 +750,12 @@ public sealed class GameplayScreen : IGameScreen
         if (curve is null)
             return;
 
-        Color comboColor = theme.GetComboColor(slider.ComboColorIndex);
+        Color comboColor = _skin is not null ? _skin.GetComboColor(slider.ComboColorIndex, theme) : theme.GetComboColor(slider.ComboColorIndex);
+        Color bodyColor = _skin is not null ? _skin.GetSliderBodyColor(comboColor) : comboColor;
+        Color? borderOverride = _skin?.GetSliderBorderOverride();
 
         // SliderRenderer builds an offscreen FBO on cache miss; called directly on backbuffer outside BeginShaderMode.
-        _sliders.DrawSlider(slider, curve, _playfield, _circleRadius, comboColor, theme, fadeAlpha);
+        _sliders.DrawSlider(slider, curve, _playfield, _circleRadius, bodyColor, theme, fadeAlpha, borderOverride);
 
         double totalDuration = Math.Max(1.0, slider.EndTimeMs - slider.StartTimeMs);
         int repeats = Math.Max(1, slider.Repeats);
@@ -760,12 +775,20 @@ public sealed class GameplayScreen : IGameScreen
                     continue;
 
                 Vector2 tickScreen = _playfield.PlayfieldToScreen(curve.PositionAtSpanProgress(tickSpanT, repeats));
-                float dotR = MathF.Max(3.5f, _playfield.ScaleLength(4.8f));
-                Color ringCol = theme.IsLightMode
-                    ? UiTheme.WithAlpha(Color.White, fadeAlpha * 0.9f)
-                    : UiTheme.WithAlpha(Color.Black, fadeAlpha * 0.6f);
-                Raylib.DrawCircleV(tickScreen, dotR + 1.5f, ringCol);
-                Raylib.DrawCircleV(tickScreen, dotR, UiTheme.WithAlpha(Color.White, fadeAlpha * 0.92f));
+                if (_skin?.SliderScorePoint is SkinSprite tickSp && tickSp.IsLoaded && !tickSp.IsBlank)
+                {
+                    float tickScale = _playfield.ScaleLength(_circleRadius) / 64f;
+                    _skin.DrawSpriteCentered(tickSp, tickScreen, tickSp.LogicalWidth * tickScale, tickSp.LogicalHeight * tickScale, 0f, UiTheme.WithAlpha(Color.White, fadeAlpha));
+                }
+                else
+                {
+                    float dotR = MathF.Max(3.5f, _playfield.ScaleLength(4.8f));
+                    Color ringCol = theme.IsLightMode
+                        ? UiTheme.WithAlpha(Color.White, fadeAlpha * 0.9f)
+                        : UiTheme.WithAlpha(Color.Black, fadeAlpha * 0.6f);
+                    Raylib.DrawCircleV(tickScreen, dotR + 1.5f, ringCol);
+                    Raylib.DrawCircleV(tickScreen, dotR, UiTheme.WithAlpha(Color.White, fadeAlpha * 0.92f));
+                }
             }
         }
 
@@ -790,8 +813,7 @@ public sealed class GameplayScreen : IGameScreen
             float shakeOsu = ComputeShakeOffsetOsu(state, tMs);
             Vector2 headScreen = _playfield.PlayfieldToScreen(curve.PositionAtProgress(0.0) + new Vector2(shakeOsu, 0f));
             float headRadius = _playfield.ScaleLength(_circleRadius);
-            DrawSdfHitCircle(headScreen, headRadius, comboColor, fadeAlpha, theme);
-            DrawComboNumber(headScreen, headRadius, slider.ComboNumber, fadeAlpha, theme);
+            DrawHitCircleWithNumber(headScreen, headRadius, comboColor, slider.ComboNumber, drawNumber: true, fadeAlpha, theme);
 
             if (tMs <= slider.StartTimeMs + _w50)
                 DrawApproachCircle(headScreen, slider.StartTimeMs, tMs, comboColor, fadeAlpha, theme);
@@ -807,11 +829,24 @@ public sealed class GameplayScreen : IGameScreen
             if (followScale > 1.02f || state.SliderTracking)
             {
                 float followRadius = _playfield.ScaleLength(_circleRadius) * followScale;
-                Color followCol = state.SliderTracking ? theme.PrimaryAccent : comboColor;
-                DrawSdfRing(ballScreen, followRadius, 0.036f, followCol, fadeAlpha * (state.SliderTracking ? 0.92f : 0.45f), theme);
+                if (_skin?.SliderFollowCircle is SkinSprite followSp && followSp.IsLoaded && !followSp.IsBlank)
+                {
+                    float followDiam = followRadius * 2f;
+                    _skin.DrawSpriteCentered(followSp, ballScreen, followDiam, followDiam, 0f, UiTheme.WithAlpha(Color.White, fadeAlpha * (state.SliderTracking ? 0.96f : 0.45f)));
+                }
+                else
+                {
+                    Color followCol = state.SliderTracking ? theme.PrimaryAccent : comboColor;
+                    DrawSdfRing(ballScreen, followRadius, 0.036f, followCol, fadeAlpha * (state.SliderTracking ? 0.92f : 0.45f), theme);
+                }
             }
 
-            if (theme.Id == VisualThemeId.MonochromeDark)
+            if (_skin?.SliderBall is SkinSprite ballSp && ballSp.IsLoaded && !ballSp.IsBlank)
+            {
+                float ballDiam = _playfield.ScaleLength(_circleRadius) * 2f;
+                _skin.DrawSpriteCentered(ballSp, ballScreen, ballDiam, ballDiam, 0f, UiTheme.WithAlpha(Color.White, fadeAlpha));
+            }
+            else if (theme.Id == VisualThemeId.MonochromeDark)
             {
                 DrawSdfHitCircle(ballScreen, ballRadius, new Color(14, 16, 22, 255), fadeAlpha, theme);
                 Raylib.DrawCircleV(ballScreen, ballRadius * 0.44f, UiTheme.WithAlpha(new Color(12, 14, 18, 255), fadeAlpha * 0.92f));
@@ -824,8 +859,42 @@ public sealed class GameplayScreen : IGameScreen
         }
     }
 
+    private void DrawHitCircleWithNumber(
+        Vector2 screenPos,
+        float radius,
+        Color comboColor,
+        int comboNumber,
+        bool drawNumber,
+        float fadeAlpha,
+        UiTheme theme)
+    {
+        if (_skin?.HitCircle is SkinSprite hc && hc.IsLoaded)
+        {
+            float diam = radius * 2f;
+            _skin.DrawSpriteCentered(hc, screenPos, diam, diam, 0f, UiTheme.WithAlpha(comboColor, fadeAlpha));
+
+            bool overlayAbove = _skin.ActiveIni.HitCircleOverlayAboveNumber;
+            if (!overlayAbove && _skin.HitCircleOverlay is SkinSprite ovBelow && ovBelow.IsLoaded)
+                _skin.DrawSpriteCentered(ovBelow, screenPos, diam, diam, 0f, UiTheme.WithAlpha(Color.White, fadeAlpha));
+
+            if (drawNumber)
+                DrawComboNumber(screenPos, radius, comboNumber, fadeAlpha, theme);
+
+            if (overlayAbove && _skin.HitCircleOverlay is SkinSprite ovAbove && ovAbove.IsLoaded)
+                _skin.DrawSpriteCentered(ovAbove, screenPos, diam, diam, 0f, UiTheme.WithAlpha(Color.White, fadeAlpha));
+            return;
+        }
+
+        DrawSdfHitCircle(screenPos, radius, comboColor, fadeAlpha, theme);
+        if (drawNumber)
+            DrawComboNumber(screenPos, radius, comboNumber, fadeAlpha, theme);
+    }
+
     private void DrawComboNumber(Vector2 screenPos, float radius, int comboNumber, float fadeAlpha, UiTheme theme)
     {
+        if (_skin is not null && _skin.TryDrawComboNumber(screenPos, radius, comboNumber, fadeAlpha))
+            return;
+
         int fontSize = Math.Clamp((int)MathF.Round(radius * 0.84f), 14, 72);
         string numText = GetComboNumberString(comboNumber);
         if (theme.Id == VisualThemeId.MonochromeDark)
@@ -1003,6 +1072,14 @@ public sealed class GameplayScreen : IGameScreen
         float approachScale = 1f + 2.5f * (float)progress;
         float ringRadius = _playfield.ScaleLength(_circleRadius) * approachScale;
         float approachAlpha = Math.Clamp(fadeAlpha * 0.90f, 0f, 0.90f);
+
+        if (_skin?.ApproachCircle is SkinSprite ac && ac.IsLoaded)
+        {
+            float diam = ringRadius * 2f;
+            _skin.DrawSpriteCentered(ac, screenPos, diam, diam, 0f, UiTheme.WithAlpha(color, approachAlpha));
+            return;
+        }
+
         DrawSdfRing(screenPos, ringRadius, 0.036f, color, approachAlpha, theme);
     }
 
@@ -1038,6 +1115,15 @@ public sealed class GameplayScreen : IGameScreen
         Vector2 perp = new(-forward.Y, forward.X);
 
         float pulse = 1f + 0.14f * MathF.Sin((float)_bgTimeSec * 13.4f);
+
+        if (_skin?.ReverseArrow is SkinSprite rev && rev.IsLoaded && !rev.IsBlank)
+        {
+            float angleDeg = MathF.Atan2(forward.Y, forward.X) * (180f / MathF.PI);
+            float scale = (_playfield.ScaleLength(_circleRadius) / 64f) * pulse;
+            _skin.DrawSpriteCentered(rev, anchorScreen, rev.LogicalWidth * scale, rev.LogicalHeight * scale, angleDeg, UiTheme.WithAlpha(Color.White, fadeAlpha));
+            return;
+        }
+
         float size = _playfield.ScaleLength(12f) * pulse;
 
         Vector2 tip = anchorScreen + forward * (size * 0.65f);
@@ -1092,8 +1178,27 @@ public sealed class GameplayScreen : IGameScreen
             float t = Math.Clamp(pop.AgeSec / pop.DurationSec, 0f, 1f);
             float alpha = t < 0.65f ? 1f : 1f - (t - 0.65f) / 0.35f;
             float scale = 1.24f - 0.24f * (1f - MathF.Pow(1f - Math.Min(1f, t * 3.5f), 2f));
-            int fontSize = Math.Clamp((int)MathF.Round(22f * scale), 14, 34);
             Vector2 pos = pop.ScreenPos + new Vector2(0f, -14f * t);
+
+            SkinSprite? judgeSprite = pop.Label switch
+            {
+                "300" => _skin?.Hit300,
+                "100" => _skin?.Hit100,
+                "50" => _skin?.Hit50,
+                "MISS" => _skin?.Hit0,
+                _ => null
+            };
+            if (judgeSprite is SkinSprite jsp && jsp.IsLoaded)
+            {
+                if (!jsp.IsBlank)
+                {
+                    float jScale = (_playfield.ScaleLength(_circleRadius) / 64f) * 0.92f * scale;
+                    _skin!.DrawSpriteCentered(jsp, pos, jsp.LogicalWidth * jScale, jsp.LogicalHeight * jScale, 0f, UiTheme.WithAlpha(Color.White, alpha));
+                }
+                continue;
+            }
+
+            int fontSize = Math.Clamp((int)MathF.Round(22f * scale), 14, 34);
 
             if (!theme.IsLightMode)
                 _fonts.DrawTextCentered(pop.Label, pos + new Vector2(0f, 1.5f), fontSize, new Color((byte)0, (byte)0, (byte)0, (byte)(140 * alpha)), bold: true);

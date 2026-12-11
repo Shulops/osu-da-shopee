@@ -24,7 +24,10 @@ public static class ProceduralHitsounds
 {
     private const float MaxAllowedPeak = 0.95f;
 
-    public static Dictionary<SoundEffectId, float[]> BuildAll(int targetSampleRate, string? skinOverrideDir = null)
+    public static Dictionary<SoundEffectId, float[]> BuildAll(
+        int targetSampleRate,
+        string? skinOverrideDir = null,
+        string? fallbackSkinDir = null)
     {
         if (targetSampleRate <= 0)
             throw new ArgumentOutOfRangeException(nameof(targetSampleRate), "Sample rate must be positive.");
@@ -43,8 +46,16 @@ public static class ProceduralHitsounds
             [SoundEffectId.MenuHover] = SynthesizeMenuHover(targetSampleRate)
         };
 
-        if (!string.IsNullOrWhiteSpace(skinOverrideDir) && Directory.Exists(skinOverrideDir))
+        // Apply base/default skin first (e.g. bundled hitnormal.wav), then active osu! skin overrides on top.
+        if (!string.IsNullOrWhiteSpace(fallbackSkinDir) && Directory.Exists(fallbackSkinDir))
+            ApplySkinOverrides(bank, targetSampleRate, fallbackSkinDir);
+
+        if (!string.IsNullOrWhiteSpace(skinOverrideDir)
+            && Directory.Exists(skinOverrideDir)
+            && !string.Equals(Path.GetFullPath(skinOverrideDir), string.IsNullOrWhiteSpace(fallbackSkinDir) ? string.Empty : Path.GetFullPath(fallbackSkinDir), StringComparison.OrdinalIgnoreCase))
+        {
             ApplySkinOverrides(bank, targetSampleRate, skinOverrideDir);
+        }
 
         return bank;
     }
@@ -62,10 +73,9 @@ public static class ProceduralHitsounds
                 {
                     string ext = Path.GetExtension(f);
                     return ext.Equals(".wav", StringComparison.OrdinalIgnoreCase)
+                        || ext.Equals(".ogg", StringComparison.OrdinalIgnoreCase)
                         || ext.Equals(".mp3", StringComparison.OrdinalIgnoreCase);
                 })
-                // Process .mp3 first so explicit .wav overrides take precedence when both exist.
-                .OrderBy(f => Path.GetExtension(f).Equals(".wav", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
                 .ToArray();
         }
         catch
@@ -73,12 +83,28 @@ public static class ProceduralHitsounds
             return;
         }
 
+        // Rank candidates per SoundEffectId so explicit direct names and normal-* osu! skin samples take precedence over soft-*/drum-*,
+        // and .wav > .ogg > .mp3 when identical stems exist.
+        var candidates = new List<(SoundEffectId Id, int Priority, string FilePath)>();
         foreach (string filePath in audioFiles)
         {
             string stem = Path.GetFileNameWithoutExtension(filePath);
-            if (int.TryParse(stem, out _) || !Enum.TryParse(stem, ignoreCase: true, out SoundEffectId id) || !Enum.IsDefined(id))
+            if (!TryMapSkinStem(stem, out SoundEffectId id, out int stemPriority))
                 continue;
 
+            string ext = Path.GetExtension(filePath);
+            int extPriority = ext.Equals(".wav", StringComparison.OrdinalIgnoreCase) ? 3
+                : ext.Equals(".ogg", StringComparison.OrdinalIgnoreCase) ? 2
+                : 1;
+
+            candidates.Add((id, stemPriority * 10 + extPriority, filePath));
+        }
+
+        // Apply from lowest priority to highest priority so highest valid file wins cleanly.
+        candidates.Sort(static (a, b) => a.Priority.CompareTo(b.Priority));
+
+        foreach (var (id, _, filePath) in candidates)
+        {
             try
             {
                 float[] decoded = DecodeSkinAudioFile(filePath, targetSampleRate);
@@ -91,14 +117,81 @@ public static class ProceduralHitsounds
             }
             catch
             {
-                // Corrupt or unsupported override audio falls back cleanly to synthesized sound.
+                // Corrupt or unsupported override audio falls back cleanly to previous/synthesized sound.
             }
+        }
+    }
+
+    private static bool TryMapSkinStem(string stem, out SoundEffectId id, out int priority)
+    {
+        id = default;
+        priority = 0;
+        if (string.IsNullOrWhiteSpace(stem) || int.TryParse(stem, out _))
+            return false;
+
+        if (Enum.TryParse(stem, ignoreCase: true, out SoundEffectId direct) && Enum.IsDefined(direct))
+        {
+            id = direct;
+            priority = 4; // Highest: direct name (hitnormal, combobreak, spinnerbonus, etc.)
+            return true;
+        }
+
+        string lower = stem.Trim().ToLowerInvariant();
+        if (lower is "menuclick" or "menuhit")
+        {
+            id = SoundEffectId.MenuHit;
+            priority = 3;
+            return true;
+        }
+        if (lower is "click-short" or "click-short-confirm" or "menuback")
+        {
+            id = SoundEffectId.MenuHover;
+            priority = 2;
+            return true;
+        }
+
+        // Standard osu! skin sample-set prefixes: normal-* (prio 3) > soft-* (prio 2) > drum-* (prio 1)
+        int setPrio = 0;
+        string suffix = lower;
+        if (lower.StartsWith("normal-", StringComparison.Ordinal))
+        {
+            setPrio = 3;
+            suffix = lower["normal-".Length..];
+        }
+        else if (lower.StartsWith("soft-", StringComparison.Ordinal))
+        {
+            setPrio = 2;
+            suffix = lower["soft-".Length..];
+        }
+        else if (lower.StartsWith("drum-", StringComparison.Ordinal))
+        {
+            setPrio = 1;
+            suffix = lower["drum-".Length..];
+        }
+        else
+        {
+            return false;
+        }
+
+        switch (suffix)
+        {
+            case "hitnormal": id = SoundEffectId.HitNormal; priority = setPrio; return true;
+            case "hitwhistle": id = SoundEffectId.HitWhistle; priority = setPrio; return true;
+            case "hitfinish": id = SoundEffectId.HitFinish; priority = setPrio; return true;
+            case "hitclap": id = SoundEffectId.HitClap; priority = setPrio; return true;
+            case "slidertick": id = SoundEffectId.SliderTick; priority = setPrio; return true;
+            case "sliderslide": id = SoundEffectId.SliderSlide; priority = setPrio; return true;
+            default: return false;
         }
     }
 
     private static float[] DecodeSkinAudioFile(string filePath, int targetSampleRate)
     {
-        if (Path.GetExtension(filePath).Equals(".mp3", StringComparison.OrdinalIgnoreCase))
+        string ext = Path.GetExtension(filePath);
+        if (ext.Equals(".ogg", StringComparison.OrdinalIgnoreCase))
+            return Mp3Decoder.DecodeVorbisToStereo(filePath, targetSampleRate);
+
+        if (ext.Equals(".mp3", StringComparison.OrdinalIgnoreCase))
         {
             using var reader = new MediaFoundationReader(filePath);
             return AudioResampler.DrainToStereo(reader.ToSampleProvider(), targetSampleRate);

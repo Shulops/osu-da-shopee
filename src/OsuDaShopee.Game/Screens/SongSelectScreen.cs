@@ -3,6 +3,7 @@ using OsuDaShopee.Audio;
 using OsuDaShopee.Core.Beatmaps;
 using OsuDaShopee.Core.Generator;
 using OsuDaShopee.Core.Settings;
+using OsuDaShopee.Core.Skins;
 using OsuDaShopee.Core.Storage;
 using OsuDaShopee.Game.Platform;
 using OsuDaShopee.Game.Rendering;
@@ -35,6 +36,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     private readonly InputManager _input;
     private readonly ScreenManager _screens;
     private readonly Action _openSettings;
+    private readonly OsuSkinManager? _skins;
 
     private readonly BeatmapGeneratorPipeline _pipeline = new();
     private readonly DemoTrackBundle _demoBundle;
@@ -94,7 +96,8 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         CursorTrailRenderer cursorTrail,
         InputManager input,
         ScreenManager screens,
-        Action openSettings)
+        Action openSettings,
+        OsuSkinManager? skins = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(audio);
@@ -119,6 +122,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         _input = input;
         _screens = screens;
         _openSettings = openSettings;
+        _skins = skins;
 
         _demoBundle = DemoBeatmapFactory.Create(_audio.SampleRate);
         _demoEntry = new LibrarySongEntry
@@ -316,7 +320,8 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             _sliders,
             _cursorTrail,
             _input,
-            _screens);
+            _screens,
+            _skins);
 
         _screens.TransitionTo(gameplay);
         return true;
@@ -638,9 +643,14 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             if (string.IsNullOrWhiteSpace(candidate))
                 continue;
             string ext = Path.GetExtension(candidate);
+            bool isSkinFolder = Directory.Exists(candidate) && File.Exists(Path.Combine(candidate, "skin.ini"));
+            bool isSkinIni = Path.GetFileName(candidate).Equals("skin.ini", StringComparison.OrdinalIgnoreCase);
             if (ext.Equals(".mp3", StringComparison.OrdinalIgnoreCase)
                 || ext.Equals(".osz", StringComparison.OrdinalIgnoreCase)
-                || ext.Equals(".osu", StringComparison.OrdinalIgnoreCase))
+                || ext.Equals(".osu", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".osk", StringComparison.OrdinalIgnoreCase)
+                || isSkinFolder
+                || isSkinIni)
             {
                 importPath = candidate;
                 break;
@@ -651,7 +661,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         {
             string ext = Path.GetExtension(dropped[0]);
             string extLabel = string.IsNullOrWhiteSpace(ext) ? "desconhecido" : ext;
-            ShowToast($"Arquivo inválido ({extLabel}): arraste um .mp3, .osz ou .osu.", isError: true);
+            ShowToast($"Arquivo inválido ({extLabel}): arraste .mp3, .osz, .osu ou skin .osk.", isError: true);
             return;
         }
 
@@ -663,16 +673,19 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         if (IsBackgroundJobRunning())
             return;
 
-        string? filePath = NativeFileDialog.OpenMp3FileDialog(title: "Importar Música (.mp3) ou Mapa osu! (.osz / .osu)");
+        string? filePath = NativeFileDialog.OpenMp3FileDialog();
         if (string.IsNullOrWhiteSpace(filePath))
             return;
 
         string ext = Path.GetExtension(filePath);
+        bool isSkinIni = Path.GetFileName(filePath).Equals("skin.ini", StringComparison.OrdinalIgnoreCase);
         if (!ext.Equals(".mp3", StringComparison.OrdinalIgnoreCase)
             && !ext.Equals(".osz", StringComparison.OrdinalIgnoreCase)
-            && !ext.Equals(".osu", StringComparison.OrdinalIgnoreCase))
+            && !ext.Equals(".osu", StringComparison.OrdinalIgnoreCase)
+            && !ext.Equals(".osk", StringComparison.OrdinalIgnoreCase)
+            && !isSkinIni)
         {
-            ShowToast("Formato inválido: selecione um arquivo .mp3, .osz ou .osu.", isError: true);
+            ShowToast("Formato inválido: selecione um arquivo .mp3, .osz, .osu ou .osk.", isError: true);
             return;
         }
 
@@ -682,6 +695,16 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     private void DispatchImportByExtension(string filePath)
     {
         string ext = Path.GetExtension(filePath);
+        bool isSkin = ext.Equals(".osk", StringComparison.OrdinalIgnoreCase)
+            || Path.GetFileName(filePath).Equals("skin.ini", StringComparison.OrdinalIgnoreCase)
+            || (Directory.Exists(filePath) && File.Exists(Path.Combine(filePath, "skin.ini")));
+
+        if (isSkin)
+        {
+            ImportSkinImmediate(filePath);
+            return;
+        }
+
         if (ext.Equals(".osz", StringComparison.OrdinalIgnoreCase)
             || ext.Equals(".osu", StringComparison.OrdinalIgnoreCase))
         {
@@ -690,6 +713,28 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         else
         {
             StartImportPipeline(filePath);
+        }
+    }
+
+    private void ImportSkinImmediate(string sourcePath)
+    {
+        if (_skins is null)
+        {
+            ShowToast("Gerenciador de skins indisponível.", isError: true);
+            return;
+        }
+
+        try
+        {
+            InstalledSkinInfo imported = _skins.ImportAndActivate(sourcePath);
+            _settings.ActiveSkinId = imported.SkinId;
+            try { _store.SaveSettings(_settings); } catch { }
+            _audio.Mixer.TriggerHitsound(SoundEffectId.HitNormal);
+            ShowToast($"Skin '{imported.DisplayName}' importada e ativada!", isError: false);
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"Falha ao importar skin .osk: {TrimErrorMessage(ex.Message)}", isError: true);
         }
     }
 
@@ -1285,7 +1330,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 UiTheme.WithAlpha(theme.PrimaryAccent, theme.IsLightMode ? 0.08f : 0.11f));
             Raylib.DrawRectangleRoundedLinesEx(layout.DropHintBadge, badgeRound, 8, 1.1f, badgeBorder);
 
-            string hintLabel = layout.DropHintBadge.Width > 175f ? "Arraste .mp3 ou .osz aqui" : "Arraste .mp3/.osz";
+            string hintLabel = layout.DropHintBadge.Width > 185f ? "Arraste .mp3, .osz ou .osk" : "Arraste .mp3/.osz/.osk";
             _fonts.DrawTextCentered(
                 hintLabel,
                 new Vector2(layout.DropHintBadge.X + layout.DropHintBadge.Width * 0.5f, layout.DropHintBadge.Y + layout.DropHintBadge.Height * 0.5f),
@@ -1294,10 +1339,10 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 bold: true);
         }
 
-        // Import MP3 button (defer Win32 file dialog to Update outside BeginDrawing/EndDrawing)
+        // Import MP3 / .osz / .osk button (defer Win32 file dialog to Update outside BeginDrawing/EndDrawing)
         if (UiPrimitives.DrawButton(
                 layout.ImportButton,
-                "+ MP3 / .osz",
+                "+ MP3 / .osz / .osk",
                 _fonts,
                 theme,
                 isPrimary: false,
@@ -2469,16 +2514,16 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         float topY = margin;
         Rectangle topBar = new(margin, topY, screenW - margin * 2f, topH);
 
-        float settingsW = 108f;
-        float importW = 148f;
+        float settingsW = 116f;
+        float importW = 192f;
         float rightGap = 10f;
 
         Rectangle settingsBtn = new(topBar.X + topBar.Width - 14f - settingsW, topBar.Y + 13f, settingsW, 42f);
         Rectangle importBtn = new(settingsBtn.X - rightGap - importW, topBar.Y + 13f, importW, 42f);
 
-        float brandReserve = 248f;
+        float brandReserve = 264f;
         float availableMid = importBtn.X - (topBar.X + brandReserve) - rightGap;
-        float dropW = availableMid >= 420f ? Math.Clamp(availableMid * 0.36f, 115f, 210f) : 0f;
+        float dropW = availableMid >= 420f ? Math.Clamp(availableMid * 0.36f, 130f, 250f) : 0f;
         Rectangle dropHint = dropW > 0f
             ? new Rectangle(importBtn.X - rightGap - dropW, topBar.Y + 15f, dropW, 38f)
             : new Rectangle(0f, 0f, 0f, 0f);

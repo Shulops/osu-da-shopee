@@ -108,6 +108,12 @@ public sealed class AudioEngine : IDisposable
         Clock.GlobalAudioOffsetMs = settings.GlobalAudioOffsetMs;
     }
 
+    public void ReloadSkinHitsounds(string? activeSkinDir, string? defaultSkinDir = null)
+    {
+        Dictionary<SoundEffectId, float[]> bank = ProceduralHitsounds.BuildAll(SampleRate, activeSkinDir, defaultSkinDir);
+        Mixer.ReplaceHitsoundBank(bank);
+    }
+
     public void LoadTrack(float[] stereoPcm, int sampleRate)
     {
         Mixer.LoadMusic(stereoPcm, sampleRate);

@@ -52,13 +52,27 @@ public sealed class CursorTrailRenderer
             _count++;
     }
 
-    public void Draw(Vector2 currentScreenPos, double nowSec, float cursorSize, bool trailEnabled, UiTheme theme)
+    public void Draw(
+        Vector2 currentScreenPos,
+        double nowSec,
+        float cursorSize,
+        bool trailEnabled,
+        UiTheme theme,
+        OsuSkinManager? skin = null,
+        bool isPressed = false)
     {
         ArgumentNullException.ThrowIfNull(theme);
         if (!float.IsFinite(currentScreenPos.X) || !float.IsFinite(currentScreenPos.Y))
             return;
 
         float scale = Math.Clamp(cursorSize, 0.5f, 2.0f);
+
+        if (skin?.Cursor is SkinSprite cursorSprite && cursorSprite.IsLoaded)
+        {
+            DrawSkinnedCursor(currentScreenPos, nowSec, scale, trailEnabled, skin, cursorSprite, isPressed);
+            return;
+        }
+
         float baseRadius = 11.5f * scale;
 
         if (trailEnabled && _count > 0 && double.IsFinite(nowSec))
@@ -119,6 +133,66 @@ public sealed class CursorTrailRenderer
         Raylib.DrawCircleV(currentScreenPos, baseRadius * 0.96f, UiTheme.WithAlpha(theme.PrimaryAccent, 0.92f));
         Raylib.DrawCircleV(currentScreenPos, baseRadius * 0.72f, theme.CursorCore);
         Raylib.DrawCircleV(currentScreenPos, baseRadius * 0.28f, theme.SecondaryAccent);
+    }
+
+    private void DrawSkinnedCursor(
+        Vector2 currentScreenPos,
+        double nowSec,
+        float scale,
+        bool trailEnabled,
+        OsuSkinManager skin,
+        SkinSprite cursorSprite,
+        bool isPressed)
+    {
+        float expand = (isPressed && skin.ActiveIni.CursorExpand) ? 1.18f : 1.0f;
+        float baseScale = scale * 0.68f; // Normalized to standard 1080p osu! cursor sizing
+
+        if (trailEnabled && _count > 0 && double.IsFinite(nowSec) && skin.CursorTrail is SkinSprite trailSprite && trailSprite.IsLoaded && !trailSprite.IsBlank)
+        {
+            int start = (_head - _count + Capacity) % Capacity;
+            float trailW = trailSprite.LogicalWidth * baseScale;
+            float trailH = trailSprite.LogicalHeight * baseScale;
+
+            for (int i = 0; i < _count; i++)
+            {
+                TrailPoint pt = _ring[(start + i) % Capacity];
+                double age = nowSec - pt.TimestampSec;
+                if (age < 0.0 || age >= LifetimeSec)
+                    continue;
+
+                float life = 1f - (float)(age / LifetimeSec);
+                float alpha = life * life * 0.85f;
+                skin.DrawSpriteCentered(trailSprite, pt.Position, trailW, trailH, 0f, UiTheme.WithAlpha(Color.White, alpha));
+            }
+        }
+
+        float rotDeg = skin.ActiveIni.CursorRotate && double.IsFinite(nowSec)
+            ? (float)((nowSec * 36.0) % 360.0)
+            : 0f;
+
+        float cw = cursorSprite.LogicalWidth * baseScale * expand;
+        float ch = cursorSprite.LogicalHeight * baseScale * expand;
+        if (skin.ActiveIni.CursorCentre)
+        {
+            skin.DrawSpriteCentered(cursorSprite, currentScreenPos, cw, ch, rotDeg, Color.White);
+        }
+        else
+        {
+            Rectangle src = new(0f, 0f, cursorSprite.Texture.Width, cursorSprite.Texture.Height);
+            Rectangle dst = new(currentScreenPos.X, currentScreenPos.Y, cw, ch);
+            Raylib.DrawTexturePro(cursorSprite.Texture, src, dst, Vector2.Zero, 0f, Color.White);
+        }
+
+        if (skin.CursorMiddle is SkinSprite midSprite && midSprite.IsLoaded && !midSprite.IsBlank)
+        {
+            skin.DrawSpriteCentered(
+                midSprite,
+                currentScreenPos,
+                midSprite.LogicalWidth * baseScale,
+                midSprite.LogicalHeight * baseScale,
+                0f,
+                Color.White);
+        }
     }
 
     private readonly record struct TrailPoint(Vector2 Position, double TimestampSec);
