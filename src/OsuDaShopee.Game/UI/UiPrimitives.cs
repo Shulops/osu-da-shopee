@@ -644,6 +644,64 @@ public static class UiPrimitives
             bold: true);
     }
 
+    /// <summary>
+    /// Draws a crisp hardware-independent GPU pointer arrow for menus and overlays so the cursor is
+    /// always 100% visible even in Windows borderless fullscreen (where OpenGL/DWM Direct Flip can hide the OS hardware cursor).
+    /// </summary>
+    public static void DrawMenuCursor(Vector2 tipPos, UiTheme theme, bool isPressed)
+    {
+        ArgumentNullException.ThrowIfNull(theme);
+        if (!float.IsFinite(tipPos.X) || !float.IsFinite(tipPos.Y))
+            return;
+
+        float scale = isPressed ? 0.90f : 1.0f;
+
+        // Sharp modern pointer geometry (CCW winding in Raylib +Y-down screen space)
+        Vector2 p0 = tipPos;
+        Vector2 p1 = tipPos + new Vector2(0f, 22f) * scale;
+        Vector2 p2 = tipPos + new Vector2(6.2f, 16.4f) * scale;
+        Vector2 p3 = tipPos + new Vector2(16.2f, 15.0f) * scale;
+
+        // Soft ambient drop shadow
+        Vector2 sh = new(1.8f, 2.4f);
+        Color shadowCol = new(0, 0, 0, 125);
+        Raylib.DrawTriangle(p0 + sh, p1 + sh, p2 + sh, shadowCol);
+        Raylib.DrawTriangle(p0 + sh, p2 + sh, p3 + sh, shadowCol);
+
+        // Subtle theme accent aura around pointer tip on dark themes or click
+        if (!theme.IsLightMode || isPressed)
+        {
+            Raylib.DrawCircleV(
+                tipPos + new Vector2(5.5f, 10f) * scale,
+                isPressed ? 13f : 10f,
+                UiTheme.WithAlpha(theme.PrimaryAccent, isPressed ? 0.28f : 0.14f));
+        }
+
+        // Crisp high-contrast fill + rim border
+        Color fillCol = theme.IsLightMode
+            ? new Color(18, 22, 32, 255)
+            : Color.White;
+        Color outlineCol = theme.IsLightMode
+            ? Color.White
+            : new Color(8, 12, 22, 245);
+        Color accentRim = isPressed ? theme.SecondaryAccent : theme.PrimaryAccent;
+
+        Raylib.DrawTriangle(p0, p1, p2, fillCol);
+        Raylib.DrawTriangle(p0, p2, p3, fillCol);
+
+        Raylib.DrawLineEx(p0, p1, 2.1f, outlineCol);
+        Raylib.DrawLineEx(p1, p2, 2.1f, outlineCol);
+        Raylib.DrawLineEx(p2, p3, 2.1f, outlineCol);
+        Raylib.DrawLineEx(p3, p0, 2.1f, outlineCol);
+
+        // Crisp inner accent edge along leading diagonal
+        Raylib.DrawLineEx(
+            tipPos + new Vector2(1.4f, 3.2f) * scale,
+            tipPos + new Vector2(12.2f, 13.4f) * scale,
+            1.4f,
+            UiTheme.WithAlpha(accentRim, 0.90f));
+    }
+
     private static float SamplePeakBucket(float[] peaks, int bucket, int totalBuckets)
     {
         if (peaks is null || peaks.Length == 0)

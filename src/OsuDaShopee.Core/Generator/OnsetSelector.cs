@@ -21,9 +21,102 @@ public sealed record SelectedNoteEvent(
     bool IsStreamStep,
     bool IsPhraseStart);
 
+public sealed record OnsetSelectionProfile(
+    DifficultyPreset BasePreset,
+    float SignalKStd,
+    float SignalFloorFrac,
+    float VocalKStd,
+    float VocalFloorFrac,
+    float BandKStd,
+    float BandFloorFrac,
+    float HighKStd,
+    float HighFloorFrac,
+    float MinProminenceRatio,
+    float HalfBeatMinP95Frac,
+    float QuarterMinP95Frac,
+    float QuarterVocalFrac,
+    float QuarterPercFrac,
+    float QuarterBurstPercFrac,
+    double MinIoiBeatMultiplier,
+    double MinIoiFloorMs,
+    int MaxBurstLength,
+    bool AllowBursts,
+    bool ReduceChorusSliders = false)
+{
+    public static OnsetSelectionProfile FromPreset(DifficultyPreset preset) => preset switch
+    {
+        DifficultyPreset.Easy => new OnsetSelectionProfile(
+            BasePreset: DifficultyPreset.Easy,
+            SignalKStd: 1.32f,
+            SignalFloorFrac: 0.25f,
+            VocalKStd: 1.45f,
+            VocalFloorFrac: 0.28f,
+            BandKStd: 1.35f,
+            BandFloorFrac: 0.32f,
+            HighKStd: 1.60f,
+            HighFloorFrac: 0.50f,
+            MinProminenceRatio: 0.30f,
+            HalfBeatMinP95Frac: 0.58f,
+            QuarterMinP95Frac: 0.78f,
+            QuarterVocalFrac: 0.65f,
+            QuarterPercFrac: 0.62f,
+            QuarterBurstPercFrac: 0.70f,
+            MinIoiBeatMultiplier: 1.0,
+            MinIoiFloorMs: 340.0,
+            MaxBurstLength: 1,
+            AllowBursts: false),
+
+        DifficultyPreset.Normal => new OnsetSelectionProfile(
+            BasePreset: DifficultyPreset.Normal,
+            SignalKStd: 1.04f,
+            SignalFloorFrac: 0.18f,
+            VocalKStd: 1.08f,
+            VocalFloorFrac: 0.20f,
+            BandKStd: 1.15f,
+            BandFloorFrac: 0.26f,
+            HighKStd: 1.50f,
+            HighFloorFrac: 0.45f,
+            MinProminenceRatio: 0.28f,
+            HalfBeatMinP95Frac: 0.20f,
+            QuarterMinP95Frac: 0.62f,
+            QuarterVocalFrac: 0.56f,
+            QuarterPercFrac: 0.54f,
+            QuarterBurstPercFrac: 0.64f,
+            MinIoiBeatMultiplier: 0.5,
+            MinIoiFloorMs: 185.0,
+            MaxBurstLength: 2,
+            AllowBursts: false),
+
+        DifficultyPreset.Hard => new OnsetSelectionProfile(
+            BasePreset: DifficultyPreset.Hard,
+            SignalKStd: 0.90f,
+            SignalFloorFrac: 0.16f,
+            VocalKStd: 0.94f,
+            VocalFloorFrac: 0.18f,
+            BandKStd: 1.06f,
+            BandFloorFrac: 0.25f,
+            HighKStd: 1.32f,
+            HighFloorFrac: 0.42f,
+            MinProminenceRatio: 0.28f,
+            HalfBeatMinP95Frac: 0.18f,
+            QuarterMinP95Frac: 0.58f,
+            QuarterVocalFrac: 0.52f,
+            QuarterPercFrac: 0.54f,
+            QuarterBurstPercFrac: 0.58f,
+            MinIoiBeatMultiplier: 0.25,
+            MinIoiFloorMs: 95.0,
+            MaxBurstLength: 7,
+            AllowBursts: true),
+
+        _ => FromPreset(DifficultyPreset.Normal)
+    };
+}
+
 /// <summary>
 /// Selects difficulty-scaled rhythmic events from HPSS spectral features and dynamic timing points,
 /// snapping to local beat subdivisions and classifying circles, sliders, and plateau spinners.
+/// DSP v4 adds pre-onset prominence filtering, quiet-section protection, and strict 1/4-beat acoustic verification
+/// so higher difficulties never hallucinate off-music notes.
 /// </summary>
 public sealed class OnsetSelector
 {
@@ -31,15 +124,23 @@ public sealed class OnsetSelector
     private const double TripletSnapToleranceMs = 18.0;
     private const double CoalesceToleranceMs = 30.0;
     private const double PhraseGapThresholdMs = 1200.0;
-    private const int MaxHardBurstLength = 7;
 
     public List<SelectedNoteEvent> Select(
         SpectralFeatures features,
         TempoAnalysisResult tempo,
-        DifficultyPreset difficulty)
+        DifficultyPreset difficulty) =>
+        Select(features, tempo, OnsetSelectionProfile.FromPreset(difficulty));
+
+    public List<SelectedNoteEvent> Select(
+        SpectralFeatures features,
+        TempoAnalysisResult tempo,
+        OnsetSelectionProfile profile)
     {
         ArgumentNullException.ThrowIfNull(features);
         ArgumentNullException.ThrowIfNull(tempo);
+        ArgumentNullException.ThrowIfNull(profile);
+
+        DifficultyPreset difficulty = profile.BasePreset;
 
         int n = features.FrameCount;
         double frameDurationMs = features.FrameDurationMs;
@@ -106,72 +207,47 @@ public sealed class OnsetSelector
 
         float p95Sig = PercentilePositive(signal, 0.95f);
 
-        // 3. Adaptive local peak picking prioritizing sung syllables & melodic phrases over metronome drum spam
+        // 3. Adaptive local peak picking with pre-onset prominence check to reject sustained compression/reverb wash
         var rawCandidates = new List<CandidatePeak>();
         CollectAdaptivePeaks(
             signal,
             frameDurationMs,
             durationMs,
-            kStd: difficulty switch
-            {
-                DifficultyPreset.Easy => 1.30f,
-                DifficultyPreset.Normal => 0.95f,
-                DifficultyPreset.Hard => 0.62f,
-                _ => 0.95f
-            },
-            minAbsFloor: difficulty switch
-            {
-                DifficultyPreset.Easy => MathF.Max(0.10f, 0.25f * maxSig),
-                DifficultyPreset.Normal => MathF.Max(0.065f, 0.16f * maxSig),
-                DifficultyPreset.Hard => MathF.Max(0.045f, 0.10f * maxSig),
-                _ => 0.065f
-            },
+            kStd: profile.SignalKStd,
+            minAbsFloor: MathF.Max(difficulty == DifficultyPreset.Easy ? 0.10f : 0.055f, profile.SignalFloorFrac * maxSig),
+            minProminenceRatio: profile.MinProminenceRatio,
             weightMultiplier: 1.0f,
             rawCandidates);
 
         // Dedicated vocal/melody syllable peaks ensure quiet verses & sung phrases always sing along cleanly
         if (vocalGain > 0f)
         {
-            float vocalK = difficulty switch
-            {
-                DifficultyPreset.Easy => 1.45f,
-                DifficultyPreset.Normal => 1.00f,
-                DifficultyPreset.Hard => 0.72f,
-                _ => 1.00f
-            };
-            float vocalFloor = difficulty switch
-            {
-                DifficultyPreset.Easy => MathF.Max(0.08f, 0.28f * maxVocal),
-                DifficultyPreset.Normal => MathF.Max(0.06f, 0.18f * maxVocal),
-                DifficultyPreset.Hard => MathF.Max(0.045f, 0.12f * maxVocal),
-                _ => 0.06f
-            };
-            CollectAdaptivePeaks(vocal, frameDurationMs, durationMs, vocalK, vocalFloor, vocalGain * 1.15f, rawCandidates);
+            float vocalFloor = MathF.Max(difficulty == DifficultyPreset.Easy ? 0.08f : 0.055f, profile.VocalFloorFrac * maxVocal);
+            CollectAdaptivePeaks(vocal, frameDurationMs, durationMs, profile.VocalKStd, vocalFloor, profile.MinProminenceRatio, vocalGain * 1.18f, rawCandidates);
         }
 
         if (difficulty != DifficultyPreset.Easy)
         {
-            float bandK = difficulty == DifficultyPreset.Hard ? 0.72f : 1.08f;
-            float bandFloorFrac = difficulty == DifficultyPreset.Hard ? 0.16f : 0.24f;
-
             if (melodyGain > 0f)
-                CollectAdaptivePeaks(melody, frameDurationMs, durationMs, bandK, MathF.Max(0.055f, bandFloorFrac * maxMelody), melodyGain * 0.95f, rawCandidates);
+                CollectAdaptivePeaks(melody, frameDurationMs, durationMs, profile.BandKStd, MathF.Max(0.06f, profile.BandFloorFrac * maxMelody), profile.MinProminenceRatio, melodyGain * 0.95f, rawCandidates);
 
             if (snareGain > 0f)
-                CollectAdaptivePeaks(snare, frameDurationMs, durationMs, bandK + 0.10f, MathF.Max(0.06f, (bandFloorFrac + 0.04f) * maxSnare), snareGain * 0.85f, rawCandidates);
+                CollectAdaptivePeaks(snare, frameDurationMs, durationMs, profile.BandKStd + 0.08f, MathF.Max(0.065f, (profile.BandFloorFrac + 0.03f) * maxSnare), profile.MinProminenceRatio, snareGain * 0.90f, rawCandidates);
 
-            if (highGain > 0f && difficulty == DifficultyPreset.Hard)
+            // Only harvest genuinely prominent bright/percussive attacks relative to overall track percussion
+            // (prevents continuous quiet hi-hat / shaker / sibilance fuzz from being amplified into fake notes!)
+            if (highGain > 0f && profile.AllowBursts)
             {
-                float highFloor = MathF.Max(0.06f, 0.24f * maxHigh);
-                CollectAdaptivePeaks(high, frameDurationMs, durationMs, 0.85f, highFloor, highGain * 0.72f, rawCandidates);
+                float highFloor = MathF.Max(0.08f, MathF.Max(profile.HighFloorFrac * maxHigh, 0.24f * maxPerc));
+                CollectAdaptivePeaks(high, frameDurationMs, durationMs, profile.HighKStd, highFloor, MathF.Max(0.32f, profile.MinProminenceRatio + 0.06f), highGain * 0.65f, rawCandidates);
             }
         }
 
-        // 4. Multi-TimingPoint grid snapping (+/- 26 ms) & subdivision filtering
+        // 4. Multi-TimingPoint grid snapping (+/- 26 ms) & strict musical subdivision verification
         var snappedCandidates = SnapAndFilterCandidates(
             rawCandidates,
             timingPoints,
-            difficulty,
+            profile,
             durationMs,
             frameDurationMs,
             signal,
@@ -181,7 +257,10 @@ public sealed class OnsetSelector
             high,
             melody,
             vocal,
+            macro2,
             maxKick,
+            maxSnare,
+            maxVocal,
             maxPerc,
             maxSig,
             p95Sig,
@@ -195,18 +274,18 @@ public sealed class OnsetSelector
         List<SnappedPeak> coalesced = CoalescePeaks(snappedCandidates);
 
         // 6. Enforce minimum IOI greedily by priority, avoiding spinners
-        List<SnappedPeak> ioiFiltered = EnforceMinimumIoi(coalesced, spinners, timingPoints, difficulty, macro2);
+        List<SnappedPeak> ioiFiltered = EnforceMinimumIoi(coalesced, spinners, timingPoints, profile, macro2);
 
-        // 7. Enforce Hard 1/4-beat burst cap (3..7 consecutive) and mark IsStreamStep
-        if (difficulty == DifficultyPreset.Hard)
-            ioiFiltered = CapHardBurstsAndMarkStreams(ioiFiltered, timingPoints);
+        // 7. Enforce burst cap and mark IsStreamStep on true consecutive 1/4 bursts
+        if (profile.AllowBursts)
+            ioiFiltered = CapHardBurstsAndMarkStreams(ioiFiltered, timingPoints, profile.MaxBurstLength);
 
         // 8. Merge circles + spinners chronologically, then build sing-along Sliders (with vocal sustain absorption)
         return BuildFinalEvents(
             ioiFiltered,
             spinners,
             timingPoints,
-            difficulty,
+            profile,
             durationMs,
             frameDurationMs,
             combinedPerc,
@@ -366,10 +445,10 @@ public sealed class OnsetSelector
 
             signal[t] = difficulty switch
             {
-                DifficultyPreset.Easy => 1.00f * k + 0.55f * s + 1.35f * v + 0.75f * m,
-                DifficultyPreset.Normal => 0.90f * k + 0.85f * s + 1.50f * v + 1.00f * m + 0.20f * h,
-                DifficultyPreset.Hard => 0.95f * k + 0.95f * s + 1.55f * v + 1.05f * m + 0.50f * h,
-                _ => 0.90f * k + 0.85f * s + 1.50f * v + 1.00f * m
+                DifficultyPreset.Easy => 1.00f * k + 0.55f * s + 1.38f * v + 0.75f * m,
+                DifficultyPreset.Normal => 0.92f * k + 0.88f * s + 1.55f * v + 1.02f * m + 0.14f * h,
+                DifficultyPreset.Hard => 0.98f * k + 1.00f * s + 1.62f * v + 1.08f * m + 0.26f * h,
+                _ => 0.92f * k + 0.88f * s + 1.55f * v + 1.02f * m
             };
         }
         return signal;
@@ -381,6 +460,7 @@ public sealed class OnsetSelector
         double durationMs,
         float kStd,
         float minAbsFloor,
+        float minProminenceRatio,
         float weightMultiplier,
         List<CandidatePeak> output)
     {
@@ -389,6 +469,7 @@ public sealed class OnsetSelector
             return;
 
         int halfWin = System.Math.Max(4, (int)System.Math.Round(750.0 / frameDurationMs));
+        int preLookback = System.Math.Clamp((int)System.Math.Round(35.0 / frameDurationMs), 1, 4);
         double[] prefixSum = new double[n + 1];
         double[] prefixSq = new double[n + 1];
 
@@ -403,6 +484,18 @@ public sealed class OnsetSelector
         {
             float v = values[t];
             if (v < minAbsFloor || v < values[t - 1] || v <= values[t + 1])
+                continue;
+
+            // Pre-onset prominence gate: real musical attacks (vocals/drums/plucks) rise sharply from a pre-onset valley,
+            // rejecting compressed loudness wall / reverb smear ripples.
+            float preValley = values[t - 1];
+            int valleyStart = System.Math.Max(0, t - preLookback);
+            for (int k = valleyStart; k < t; k++)
+            {
+                if (values[k] < preValley)
+                    preValley = values[k];
+            }
+            if ((v - preValley) < v * minProminenceRatio)
                 continue;
 
             int lo = System.Math.Max(0, t - halfWin);
@@ -429,7 +522,7 @@ public sealed class OnsetSelector
     private static List<SnappedPeak> SnapAndFilterCandidates(
         List<CandidatePeak> rawCandidates,
         List<TimingPoint> timingPoints,
-        DifficultyPreset difficulty,
+        OnsetSelectionProfile profile,
         double durationMs,
         double frameDurationMs,
         float[] signal,
@@ -439,7 +532,10 @@ public sealed class OnsetSelector
         float[] high,
         float[] melody,
         float[] vocal,
+        float[] macro2,
         float maxKick,
+        float maxSnare,
+        float maxVocal,
         float maxPerc,
         float maxSig,
         float p95Sig,
@@ -449,6 +545,7 @@ public sealed class OnsetSelector
         float melodyGain,
         float vocalGain)
     {
+        DifficultyPreset difficulty = profile.BasePreset;
         var snapped = new List<SnappedPeak>(rawCandidates.Count);
         const int div = 4; // Always evaluate 1/4-beat grid so 3-3-2 Funk/Pop syncopations snap cleanly!
         double maxEventTimeMs = System.Math.Max(0.0, durationMs - 60.0);
@@ -466,6 +563,13 @@ public sealed class OnsetSelector
                 if (quietIntroBlip)
                     continue;
             }
+
+            float localEnergy = macro2[frame];
+            // Suppress near-silence & quiet breakdown low-amplitude ripples unless unmistakably audible
+            if (localEnergy < 0.06f && peak.Strength < 0.52f * p95Sig)
+                continue;
+            if (localEnergy < 0.22f && peak.Strength < 0.44f * p95Sig)
+                continue;
 
             TimingPoint tp = TimingPointUtility.GetAt(timingPoints, peak.TimeMs);
             double beatLengthMs = tp.BeatLengthMs;
@@ -486,6 +590,9 @@ public sealed class OnsetSelector
             bool isOffGrid = false;
 
             float localKick = MaxNeighborhood(kick, frame, 1);
+            float localSnare = MaxNeighborhood(snare, frame, 1);
+            float localVocal = MaxNeighborhood(vocal, frame, 1);
+            float localPerc = MaxNeighborhood(combinedPerc, frame, 1);
 
             if (snapErrorMs <= GridSnapToleranceMs && snappedTimeMs >= 0.0 && snappedTimeMs <= maxEventTimeMs)
             {
@@ -494,65 +601,63 @@ public sealed class OnsetSelector
 
                 if (mod == 0)
                 {
-                    subWeight = 1.22f; // Strong downbeat priority without drowning dominant syncopated kicks
+                    subWeight = 1.24f; // Strong downbeat priority without drowning dominant syncopated kicks
                 }
                 else if (mod == 2)
                 {
                     if (difficulty == DifficultyPreset.Easy)
                     {
-                        bool strongOffbeat = peak.Strength >= 0.58f * p95Sig
+                        bool strongOffbeat = peak.Strength >= profile.HalfBeatMinP95Frac * p95Sig
                             || (maxKick > 0f && localKick >= 0.42f * maxKick);
                         if (!strongOffbeat)
                             continue;
+                    }
+                    else if (peak.Strength < profile.HalfBeatMinP95Frac * p95Sig
+                        && !(maxKick > 0f && localKick >= 0.25f * maxKick)
+                        && !(maxSnare > 0f && localSnare >= 0.25f * maxSnare)
+                        && !(maxVocal > 0f && localVocal >= 0.26f * maxVocal))
+                    {
+                        continue;
                     }
                     subWeight = 1.12f;
                 }
                 else
                 {
-                    // 1/4 or 3/4 syncopation (e.g. Brazilian Funk 3-3-2 / Pop tresillo)
-                    if (difficulty == DifficultyPreset.Easy)
-                    {
-                        bool hugeSyncopation = peak.Strength >= 0.78f * p95Sig
-                            || (maxKick > 0f && localKick >= 0.62f * maxKick);
-                        if (!hugeSyncopation)
-                            continue;
-                        subWeight = 0.96f;
-                    }
-                    else if (difficulty == DifficultyPreset.Normal)
-                    {
-                        bool strongSyncopation = peak.Strength >= 0.50f * p95Sig
-                            || (maxKick > 0f && localKick >= 0.38f * maxKick);
-                        if (!strongSyncopation)
-                            continue;
-                        subWeight = 1.08f;
-                        isQuarterStep = true;
-                    }
-                    else
-                    {
-                        subWeight = 1.00f;
-                        isQuarterStep = true;
-                    }
+                    // 1/4 or 3/4 syncopation / burst step: ALWAYS acoustically verified (zero phantom 1/4 spam!)
+                    float quietBoost = localEnergy < 0.34f ? 1.42f : 1.0f;
+                    bool strongQuarter =
+                        peak.Strength >= profile.QuarterMinP95Frac * quietBoost * p95Sig
+                        || (maxVocal > 0f && vocalGain > 0f && localVocal >= profile.QuarterVocalFrac * quietBoost * maxVocal && peak.Strength >= 0.32f * p95Sig)
+                        || (maxKick > 0f && localKick >= profile.QuarterPercFrac * quietBoost * maxKick)
+                        || (maxSnare > 0f && localSnare >= profile.QuarterPercFrac * quietBoost * maxSnare)
+                        || (profile.AllowBursts && localEnergy >= 0.50f && maxPerc > 0f && localPerc >= profile.QuarterBurstPercFrac * maxPerc);
+
+                    if (!strongQuarter)
+                        continue;
+
+                    subWeight = difficulty == DifficultyPreset.Easy ? 0.96f : (difficulty == DifficultyPreset.Normal ? 1.06f : 1.00f);
+                    isQuarterStep = difficulty != DifficultyPreset.Easy;
                 }
             }
             else if (difficulty != DifficultyPreset.Easy
                      && tripletErrorMs <= TripletSnapToleranceMs
                      && tripletTimeMs >= 0.0
                      && tripletTimeMs <= maxEventTimeMs
-                     && peak.Strength >= 0.62f * p95Sig)
+                     && peak.Strength >= 0.66f * p95Sig)
             {
                 finalTimeMs = tripletTimeMs;
-                subWeight = 0.95f;
+                subWeight = 0.94f;
                 isQuarterStep = true;
             }
             else
             {
                 // Strict off-grid rejection: keep only rare unmistakable transients so notes stay musically locked
-                float offGridMin = difficulty == DifficultyPreset.Easy ? 0.95f * p95Sig : 0.88f * p95Sig;
+                float offGridMin = difficulty == DifficultyPreset.Easy ? 0.95f * p95Sig : 0.90f * p95Sig;
                 if (peak.Strength < offGridMin || peak.TimeMs > maxEventTimeMs)
                     continue;
 
                 finalTimeMs = peak.TimeMs;
-                subWeight = 0.85f;
+                subWeight = 0.84f;
                 isOffGrid = true;
             }
 
@@ -622,9 +727,10 @@ public sealed class OnsetSelector
         List<SnappedPeak> candidates,
         List<SpinnerCandidate> spinners,
         List<TimingPoint> timingPoints,
-        DifficultyPreset difficulty,
+        OnsetSelectionProfile profile,
         float[] macro2)
     {
+        DifficultyPreset difficulty = profile.BasePreset;
         var orderedByPriority = new List<SnappedPeak>(candidates);
         orderedByPriority.Sort(static (a, b) => b.Priority.CompareTo(a.Priority));
 
@@ -633,7 +739,7 @@ public sealed class OnsetSelector
         foreach (SnappedPeak cand in orderedByPriority)
         {
             TimingPoint tp = TimingPointUtility.GetAt(timingPoints, cand.TimeMs);
-            double minIoi = GetMinimumIoiMs(difficulty, tp.BeatLengthMs);
+            double minIoi = System.Math.Max(tp.BeatLengthMs * profile.MinIoiBeatMultiplier - 2.0, profile.MinIoiFloorMs);
 
             if (difficulty == DifficultyPreset.Easy)
             {
@@ -677,11 +783,13 @@ public sealed class OnsetSelector
 
     private static List<SnappedPeak> CapHardBurstsAndMarkStreams(
         List<SnappedPeak> chronological,
-        List<TimingPoint> timingPoints)
+        List<TimingPoint> timingPoints,
+        int maxBurstLength)
     {
         if (chronological.Count == 0)
             return chronological;
 
+        int safeBurstCap = System.Math.Max(3, maxBurstLength);
         var capped = new List<SnappedPeak>(chronological.Count) { chronological[0] };
         int burstRunCount = 1;
         bool requirePostBurstIsolation = false;
@@ -693,9 +801,9 @@ public sealed class OnsetSelector
 
             if (IsQuarterBurstStep(prev, curr, timingPoints))
             {
-                if (burstRunCount >= MaxHardBurstLength || requirePostBurstIsolation)
+                if (burstRunCount >= safeBurstCap || requirePostBurstIsolation)
                 {
-                    // Skip immediate 1/4-beat step after a 7-note burst (and keep the release anchor isolated)
+                    // Skip immediate 1/4-beat step after a max burst (and keep the release anchor isolated)
                     continue;
                 }
 
@@ -704,7 +812,7 @@ public sealed class OnsetSelector
             }
             else
             {
-                bool justEndedMaxBurst = burstRunCount >= MaxHardBurstLength;
+                bool justEndedMaxBurst = burstRunCount >= safeBurstCap;
                 capped.Add(curr);
                 burstRunCount = 1;
                 requirePostBurstIsolation = justEndedMaxBurst;
@@ -751,7 +859,7 @@ public sealed class OnsetSelector
         List<SnappedPeak> notes,
         List<SpinnerCandidate> spinners,
         List<TimingPoint> timingPoints,
-        DifficultyPreset difficulty,
+        OnsetSelectionProfile profile,
         double durationMs,
         double frameDurationMs,
         float[] combinedPerc,
@@ -762,6 +870,7 @@ public sealed class OnsetSelector
         float maxPerc,
         float vocalGain)
     {
+        DifficultyPreset difficulty = profile.BasePreset;
         var merged = new List<(bool IsSpinner, SnappedPeak? Peak, SpinnerCandidate? Spinner, double TimeMs)>(notes.Count + spinners.Count);
         foreach (SnappedPeak p in notes)
             merged.Add((false, p, null, p.TimeMs));
@@ -856,7 +965,8 @@ public sealed class OnsetSelector
                 : System.Math.Max(p.TimeMs, durationMs - 60.0);
             double gapToNext = nextTimeMs - p.TimeMs;
 
-            if (!p.IsStreamStep && !(nextIsStreamStep && gapToNext < beatMs * 0.6))
+            bool skipSliderForChorusAim = profile.ReduceChorusSliders && energy01 >= 0.56f && gapToNext <= beatMs * 1.15;
+            if (!skipSliderForChorusAim && !p.IsStreamStep && !(nextIsStreamStep && gapToNext < beatMs * 0.6))
             {
                 if (TryAbsorbHeldPhraseSlider(
                     merged,
@@ -1206,14 +1316,6 @@ public sealed class OnsetSelector
             _ => HitSoundFlags.Normal
         };
     }
-
-    private static double GetMinimumIoiMs(DifficultyPreset difficulty, double beatLengthMs) => difficulty switch
-    {
-        DifficultyPreset.Easy => System.Math.Max(beatLengthMs - 2.0, 340.0),
-        DifficultyPreset.Normal => System.Math.Max(beatLengthMs * 0.5 - 2.0, 185.0),
-        DifficultyPreset.Hard => System.Math.Max(beatLengthMs * 0.25 - 2.0, 95.0),
-        _ => System.Math.Max(beatLengthMs * 0.5 - 2.0, 185.0)
-    };
 
     private static DominantBand ClassifyBand(float kick, float snare, float high, float melody)
     {

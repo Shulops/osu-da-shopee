@@ -488,7 +488,7 @@ public sealed class GameplayScreen : IGameScreen
             _audio,
             _settings,
             onRetry: () => _screens.TransitionTo(new GameplayScreen(
-                _context, _audio, _settings, _themes, _shaders, _fonts, _sliders, _cursorTrail, _input, _screens)),
+                _context, _audio, _settings, _themes, _shaders, _fonts, _sliders, _cursorTrail, _input, _screens, _skin)),
             onBackToMenu: () => _context.OnExitToMenu?.Invoke());
 
         _screens.TransitionTo(results);

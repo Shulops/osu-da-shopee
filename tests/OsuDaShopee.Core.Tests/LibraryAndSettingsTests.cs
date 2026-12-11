@@ -323,4 +323,70 @@ public class LibraryAndSettingsTests
             }
         ]
     };
+
+    [Fact]
+    public void LibraryStore_SaveAndLoadRoundTrip_PreservesEightGeneratedDifficultiesAndIndependentScores()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"OsuDaShopee_Ladder_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+
+        try
+        {
+            string sourceMp3 = Path.Combine(tempRoot, "ladder_song.mp3");
+            File.WriteAllBytes(sourceMp3, "DUMMY-MP3-LADDER"u8.ToArray());
+
+            var metadata = new BeatmapSetMetadata
+            {
+                Title = "Star Ladder Test",
+                Artist = "DSP v4",
+                DurationMs = 90_000.0,
+                MinBpm = 150.0,
+                MaxBpm = 150.0,
+                GeneratorVersion = 4
+            };
+
+            var classic = new Dictionary<DifficultyPreset, Beatmap>
+            {
+                [DifficultyPreset.Easy] = CreateSampleBeatmap("classic-easy", DifficultyPreset.Easy, 5.0f, 3.0f, 1),
+                [DifficultyPreset.Normal] = CreateSampleBeatmap("classic-normal", DifficultyPreset.Normal, 7.5f, 4.0f, 2),
+                [DifficultyPreset.Hard] = CreateSampleBeatmap("classic-hard", DifficultyPreset.Hard, 9.0f, 4.5f, 3)
+            };
+
+            string[] tierNames = ["Easy", "Normal", "Hard", "Insane", "Expert", "Extra", "Master", "Godmode"];
+            var ladder = new List<Beatmap>();
+            for (int i = 0; i < tierNames.Length; i++)
+            {
+                Beatmap m = CreateSampleBeatmap($"generated-t{i + 1}-{tierNames[i].ToLowerInvariant()}-42", i == 0 ? DifficultyPreset.Easy : (i == 1 ? DifficultyPreset.Normal : DifficultyPreset.Hard), 5.5f + i * 0.6f, 3.3f + i * 0.24f, 42);
+                m.DifficultyName = tierNames[i];
+                m.StarRating = 2.0 + i;
+                ladder.Add(m);
+            }
+
+            var store = new LibraryStore(tempRoot);
+            LibrarySongEntry saved = store.SaveImportedSong(sourceMp3, metadata, null, classic, ladder);
+
+            Assert.Equal(8, saved.GetOrderedBeatmaps().Count);
+
+            // Record distinct scores on Master (7★/8★) vs Godmode (9★) — both share DifficultyPreset.Hard, must NOT collide!
+            Beatmap master = saved.GetOrderedBeatmaps()[6];
+            Beatmap godmode = saved.GetOrderedBeatmaps()[7];
+            var masterScore = new PlayScoreRecord { BeatmapId = master.Id, Score = 910_000, Accuracy = 97.5, Grade = Grade.S, MaxCombo = 120 };
+            var godScore = new PlayScoreRecord { BeatmapId = godmode.Id, Score = 540_000, Accuracy = 92.1, Grade = Grade.A, MaxCombo = 80 };
+
+            Assert.True(store.SaveBestScoreById(saved, master, masterScore));
+            Assert.True(store.SaveBestScoreById(saved, godmode, godScore));
+
+            LibrarySongEntry reloaded = Assert.Single(store.LoadAllSongs());
+            Assert.Equal(8, reloaded.GetOrderedBeatmaps().Count);
+            Assert.Equal("Godmode", reloaded.GetOrderedBeatmaps()[7].DifficultyName);
+            Assert.Equal(910_000, reloaded.GetBestScore(reloaded.GetOrderedBeatmaps()[6])?.Score);
+            Assert.Equal(540_000, reloaded.GetBestScore(reloaded.GetOrderedBeatmaps()[7])?.Score);
+            Assert.Null(reloaded.GetBestScore(reloaded.GetOrderedBeatmaps()[2])); // Hard untouched
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
 }

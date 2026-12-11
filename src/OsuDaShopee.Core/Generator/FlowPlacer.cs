@@ -5,9 +5,29 @@ using OsuDaShopee.Core.Math;
 
 namespace OsuDaShopee.Core.Generator;
 
+public sealed record PlacementProfile(
+    DifficultyPreset BasePreset,
+    double MaxSpeedCap,
+    float SpacingScale,
+    float JumpAngleSharpness,
+    float StreamSpacingFactor,
+    int ComboCap,
+    double TickRate,
+    float MinEdgeMargin = 48f)
+{
+    public static PlacementProfile FromPreset(DifficultyPreset preset) => preset switch
+    {
+        DifficultyPreset.Easy => new PlacementProfile(DifficultyPreset.Easy, 0.55, 0.65f, 0.10f, 0.90f, 4, 1.0, 48f),
+        DifficultyPreset.Normal => new PlacementProfile(DifficultyPreset.Normal, 0.80, 0.88f, 0.35f, 0.95f, 6, 1.0, 48f),
+        DifficultyPreset.Hard => new PlacementProfile(DifficultyPreset.Hard, 1.05, 1.00f, 0.50f, 1.00f, 8, 2.0, 48f),
+        _ => FromPreset(DifficultyPreset.Normal)
+    };
+}
+
 /// <summary>
 /// Places selected rhythmic events across the 512x384 osu! playfield using ergonomic velocity-bounded
 /// cursor flow, angular momentum, harmonic centroid contour steering, safe margins, and slider curve synthesis.
+/// Supports both classic 3-tier presets and extended 2★–9★ aim-geometry profiles.
 /// </summary>
 public sealed class FlowPlacer
 {
@@ -19,11 +39,22 @@ public sealed class FlowPlacer
         DifficultyPreset difficulty,
         float cs,
         float sliderVelocity,
+        int seed) =>
+        Place(events, tempo, PlacementProfile.FromPreset(difficulty), cs, sliderVelocity, seed);
+
+    public List<HitObject> Place(
+        IReadOnlyList<SelectedNoteEvent> events,
+        TempoAnalysisResult tempo,
+        PlacementProfile profile,
+        float cs,
+        float sliderVelocity,
         int seed)
     {
         ArgumentNullException.ThrowIfNull(events);
         ArgumentNullException.ThrowIfNull(tempo);
+        ArgumentNullException.ThrowIfNull(profile);
 
+        DifficultyPreset difficulty = profile.BasePreset;
         var objects = new List<HitObject>(events.Count);
         if (events.Count == 0)
             return objects;
@@ -32,10 +63,11 @@ public sealed class FlowPlacer
         float safeSv = float.IsFinite(sliderVelocity) && sliderVelocity > 0.05f ? sliderVelocity : 1.0f;
         float radius = DifficultyMetrics.CircleRadiusOsuPx(safeCs);
 
-        float minX = System.Math.Max(48f, radius + 12f);
-        float maxX = System.Math.Min(464f, PlayfieldTransform.PlayfieldWidth - radius - 12f);
-        float minY = System.Math.Max(48f, radius + 12f);
-        float maxY = System.Math.Min(336f, PlayfieldTransform.PlayfieldHeight - radius - 12f);
+        float edgePad = System.Math.Clamp(profile.MinEdgeMargin, 36f, 56f);
+        float minX = System.Math.Max(edgePad, radius + 8f);
+        float maxX = System.Math.Min(PlayfieldTransform.PlayfieldWidth - edgePad, PlayfieldTransform.PlayfieldWidth - radius - 8f);
+        float minY = System.Math.Max(edgePad, radius + 8f);
+        float maxY = System.Math.Min(PlayfieldTransform.PlayfieldHeight - edgePad, PlayfieldTransform.PlayfieldHeight - radius - 8f);
         if (minX > maxX)
         {
             minX = maxX = PlayfieldCenter.X;
@@ -45,21 +77,10 @@ public sealed class FlowPlacer
             minY = maxY = PlayfieldCenter.Y;
         }
 
-        double maxSpeedCap = difficulty switch
-        {
-            DifficultyPreset.Easy => 0.55,
-            DifficultyPreset.Normal => 0.80,
-            DifficultyPreset.Hard => 1.05,
-            _ => 0.80
-        };
-
-        float spacingScale = difficulty switch
-        {
-            DifficultyPreset.Easy => 0.65f,
-            DifficultyPreset.Normal => 0.88f,
-            DifficultyPreset.Hard => 1.0f,
-            _ => 0.88f
-        };
+        double maxSpeedCap = profile.MaxSpeedCap;
+        float spacingScale = profile.SpacingScale;
+        float angleSharpness = System.Math.Clamp(profile.JumpAngleSharpness, 0f, 1f);
+        float streamSpacingFactor = System.Math.Clamp(profile.StreamSpacingFactor, 0.70f, 4.20f);
 
         List<TimingPoint> timingPoints = TimingPointUtility.Normalize(tempo.TimingPoints);
         var rng = new Random(seed);
@@ -82,13 +103,7 @@ public sealed class FlowPlacer
         int comboColorIdx = 0;
         int comboNumber = 0;
         int objectsInCombo = 0;
-        int comboCap = difficulty switch
-        {
-            DifficultyPreset.Easy => 4,
-            DifficultyPreset.Normal => 6,
-            DifficultyPreset.Hard => 8,
-            _ => 6
-        };
+        int comboCap = System.Math.Max(3, profile.ComboCap);
 
         for (int i = 0; i < events.Count; i++)
         {
@@ -169,37 +184,49 @@ public sealed class FlowPlacer
             {
                 double dt = System.Math.Max(1.0, evTimeMs - prevNonSpinnerEndTimeMs);
                 float maxAllowedDist = (float)(maxSpeedCap * dt * 0.98);
-                bool isStream = (ev.IsStreamStep && events[i - 1].IsStreamStep && dt <= 175.0) || dt <= 150.0;
+                bool isStream = (ev.IsStreamStep && events[i - 1].IsStreamStep && dt <= 175.0)
+                    || (dt <= 135.0 && angleSharpness < 0.72f);
 
                 float targetDist;
                 if (isStream)
                 {
                     float frac = 0.5f * evEnergy + 0.5f * (float)rng.NextDouble();
-                    targetDist = radius * (0.75f + 0.40f * frac);
-                    heading += angularVel * 0.65 + (rng.NextDouble() - 0.5) * 0.14;
+                    targetDist = radius * (0.75f + 0.42f * frac) * streamSpacingFactor;
+                    heading += angularVel * (0.65 + 0.35 * angleSharpness) + (rng.NextDouble() - 0.5) * 0.18;
                 }
                 else if (dt <= 350.0)
                 {
                     float frac = 0.6f * evEnergy + 0.4f * (float)rng.NextDouble();
-                    targetDist = radius * (1.8f + 1.4f * frac) * spacingScale;
-                    heading += angularVel + (rng.NextDouble() - 0.5) * 0.55;
+                    targetDist = radius * (1.8f + 1.5f * frac) * spacingScale;
+                    if (angleSharpness >= 0.55f && evEnergy >= 0.32f)
+                    {
+                        // Authentic high-star osu! jump geometry: crisp triangles, stars & acute-angle zig-zags!
+                        double sharpTurn = (1.35 + 1.40 * angleSharpness) + (rng.NextDouble() - 0.5) * 0.50;
+                        double turnDir = (i % 2 == 0) ? 1.0 : -1.0;
+                        heading += turnDir * sharpTurn;
+                    }
+                    else
+                    {
+                        heading += angularVel + (rng.NextDouble() - 0.5) * (0.55 + 0.55 * angleSharpness);
+                    }
                 }
                 else
                 {
                     if (evEnergy >= 0.45f)
                     {
                         float hiFrac = System.Math.Clamp((evEnergy - 0.45f) / 0.55f * 0.65f + (float)rng.NextDouble() * 0.35f, 0f, 1f);
-                        targetDist = radius * (3.5f + 1.7f * hiFrac) * spacingScale;
+                        targetDist = radius * (3.5f + 1.8f * hiFrac) * spacingScale;
                         double turnMag = difficulty == DifficultyPreset.Easy
                             ? 0.45 + rng.NextDouble() * 0.70
-                            : 1.15 + rng.NextDouble() * 1.35;
-                        heading += (angularVel >= 0 ? 1.0 : -1.0) * turnMag;
+                            : (1.15 + 1.25 * angleSharpness) + rng.NextDouble() * 0.95;
+                        double turnDir = angleSharpness >= 0.60f ? ((i % 2 == 0) ? 1.0 : -1.0) : (angularVel >= 0 ? 1.0 : -1.0);
+                        heading += turnDir * turnMag;
                     }
                     else
                     {
                         float loFrac = System.Math.Clamp(evEnergy / 0.45f * 0.65f + (float)rng.NextDouble() * 0.35f, 0f, 1f);
                         targetDist = radius * (2.0f + 1.4f * loFrac) * spacingScale;
-                        heading += angularVel * 1.2 + (rng.NextDouble() - 0.5) * 0.8;
+                        heading += angularVel * 1.2 + (rng.NextDouble() - 0.5) * (0.8 + 0.6 * angleSharpness);
                     }
                 }
 
@@ -211,13 +238,32 @@ public sealed class FlowPlacer
                     {
                         double desiredVerticalAngle = deltaCentroid > 0f ? -System.Math.PI * 0.5 : System.Math.PI * 0.5;
                         double angleDiff = WrapPi(desiredVerticalAngle - heading);
-                        double pitchBias = System.Math.Clamp(MathF.Abs(deltaCentroid) / 1200.0, 0.0, 0.35);
+                        double pitchBias = System.Math.Clamp(MathF.Abs(deltaCentroid) / 1200.0, 0.0, 0.35 * (1.0 - 0.5 * angleSharpness));
                         heading += angleDiff * pitchBias;
                     }
                 }
 
                 targetDist = System.Math.Min(targetDist, maxAllowedDist);
-                placedPos = StepInsideSafeBounds(prevNonSpinnerEndPos, heading, targetDist, minX, maxX, minY, maxY, ref heading);
+                if (angleSharpness >= 0.72f && targetDist >= 185f && (!isStream || streamSpacingFactor >= 2.2f))
+                {
+                    placedPos = StepCrossPlayfieldJump(
+                        prevNonSpinnerEndPos,
+                        heading,
+                        targetDist,
+                        minX, maxX, minY, maxY,
+                        rng,
+                        ref heading);
+                }
+                else
+                {
+                    placedPos = StepInsideSafeBounds(
+                        prevNonSpinnerEndPos,
+                        heading,
+                        targetDist,
+                        minX, maxX, minY, maxY,
+                        ref heading,
+                        preferWideReach: angleSharpness >= 0.55f && targetDist >= 145f);
+                }
 
                 // Final strict velocity cap enforcement via convex pullback
                 float actualDist = Vector2.Distance(prevNonSpinnerEndPos, placedPos);
@@ -237,6 +283,7 @@ public sealed class FlowPlacer
                     heading,
                     difficulty,
                     safeSv,
+                    profile.TickRate,
                     timingPoints,
                     minX, maxX, minY, maxY,
                     comboNumber,
@@ -286,6 +333,7 @@ public sealed class FlowPlacer
         double heading,
         DifficultyPreset difficulty,
         float sliderVelocity,
+        double tickRate,
         List<TimingPoint> timingPoints,
         float minX,
         float maxX,
@@ -392,7 +440,6 @@ public sealed class FlowPlacer
 
         double effectivePixelLength = builtCurve.TotalLength > 1e-3f ? builtCurve.TotalLength : pixelLength;
 
-        double tickRate = difficulty == DifficultyPreset.Hard ? 2.0 : 1.0;
         List<double> tickTimes = ComputeTickTimes(ev.TimeMs, ev.TimeMs + durationMs, singleSpanMs, repeats, beatLengthMs, tickRate);
         List<HitSoundFlags> edgeSounds = BuildEdgeHitSounds(ev.HitSound, repeats);
 
@@ -516,7 +563,8 @@ public sealed class FlowPlacer
         float maxX,
         float minY,
         float maxY,
-        ref double heading)
+        ref double heading,
+        bool preferWideReach = false)
     {
         const float softPad = 8f;
         float sMinX = System.Math.Min(PlayfieldCenter.X, minX + softPad);
@@ -559,10 +607,97 @@ public sealed class FlowPlacer
             }
         }
 
+        // For high-star cross-screen jumps, if full distance didn't fit on exact circle, pick the in-bounds ray with maximum reach!
+        if (preferWideReach)
+        {
+            Vector2 bestPt = ClampToSafe(origin, minX, maxX, minY, maxY);
+            float bestScore = -1f;
+            double bestAngle = centerAngle;
+            for (int k = 0; k < 24; k++)
+            {
+                double a = preferredAngle + k * (System.Math.PI * 2.0 / 24.0);
+                Vector2 cand = ClampToSafe(origin + new Vector2(distance * MathF.Cos((float)a), distance * MathF.Sin((float)a)), minX, maxX, minY, maxY);
+                float d = Vector2.Distance(origin, cand);
+                float angleAlignment = (float)(1.0 - System.Math.Abs(WrapPi(a - preferredAngle)) / System.Math.PI);
+                float score = d + angleAlignment * 24f;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestPt = cand;
+                    bestAngle = System.Math.Atan2(cand.Y - origin.Y, cand.X - origin.X);
+                }
+            }
+            heading = bestAngle;
+            return bestPt;
+        }
+
         heading = centerAngle;
         return ClampToSafe(
             origin + new Vector2(distance * MathF.Cos((float)centerAngle), distance * MathF.Sin((float)centerAngle)),
             minX, maxX, minY, maxY);
+    }
+
+    /// <summary>
+    /// Synthesizes authentic high-star (7★–9★) osu! cross-screen jump patterns (wide diagonals, sharp stars,
+    /// opposite-quadrant snaps) strictly within safe playfield margins without getting stuck in corners.
+    /// </summary>
+    private static Vector2 StepCrossPlayfieldJump(
+        Vector2 origin,
+        double preferredAngle,
+        float desiredDist,
+        float minX,
+        float maxX,
+        float minY,
+        float maxY,
+        Random rng,
+        ref double heading)
+    {
+        float targetXSide = origin.X < PlayfieldCenter.X ? maxX : minX;
+        float targetYSide = origin.Y < PlayfieldCenter.Y ? maxY : minY;
+
+        float spanX = maxX - minX;
+        float spanY = maxY - minY;
+
+        // Evaluate 3 classic high-star jump destinations: opposite corner, opposite horizontal edge, opposite vertical edge.
+        // For extreme 9★ full-screen jumps (desiredDist >= 330px), tighten corner jitter so full diagonal reach (~430-465px) is unlocked.
+        float cornerJitterX = desiredDist >= 330f ? 0.08f : 0.22f;
+        float cornerJitterY = desiredDist >= 330f ? 0.10f : 0.26f;
+        Vector2 oppCorner = new(
+            targetXSide + (origin.X < PlayfieldCenter.X ? -1f : 1f) * (float)rng.NextDouble() * spanX * cornerJitterX,
+            targetYSide + (origin.Y < PlayfieldCenter.Y ? -1f : 1f) * (float)rng.NextDouble() * spanY * cornerJitterY);
+        Vector2 oppHoriz = new(
+            targetXSide + (origin.X < PlayfieldCenter.X ? -1f : 1f) * (float)rng.NextDouble() * spanX * 0.14f,
+            minY + (float)rng.NextDouble() * spanY);
+        Vector2 oppVert = new(
+            minX + (float)rng.NextDouble() * spanX,
+            targetYSide + (origin.Y < PlayfieldCenter.Y ? -1f : 1f) * (float)rng.NextDouble() * spanY * 0.14f);
+
+        Vector2 bestAnchor = oppCorner;
+        float bestErr = float.MaxValue;
+        foreach (Vector2 cand in new[] { oppCorner, oppHoriz, oppVert })
+        {
+            Vector2 clamped = ClampToSafe(cand, minX, maxX, minY, maxY);
+            float d = Vector2.Distance(origin, clamped);
+            // Prefer anchors that can reach at least desiredDist (or as close as physically possible inside safe bounds)
+            float err = d >= desiredDist ? (d - desiredDist) * 0.25f : (desiredDist - d);
+            if (err < bestErr)
+            {
+                bestErr = err;
+                bestAnchor = clamped;
+            }
+        }
+
+        Vector2 delta = bestAnchor - origin;
+        float fullDist = delta.Length();
+        if (fullDist < 1e-3f)
+            return StepInsideSafeBounds(origin, preferredAngle, desiredDist, minX, maxX, minY, maxY, ref heading, preferWideReach: true);
+
+        float stepLen = System.Math.Min(desiredDist, fullDist);
+        Vector2 result = ClampToSafe(origin + (delta / fullDist) * stepLen, minX, maxX, minY, maxY);
+        Vector2 actual = result - origin;
+        if (actual.LengthSquared() > 1e-3f)
+            heading = System.Math.Atan2(actual.Y, actual.X);
+        return result;
     }
 
     private static List<double> ComputeTickTimes(

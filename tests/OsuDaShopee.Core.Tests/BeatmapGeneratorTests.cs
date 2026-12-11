@@ -801,4 +801,126 @@ public class BeatmapGeneratorTests
 
         return samples;
     }
+
+    [Fact]
+    public void Pipeline_GeneratesEightDifficultyStarLadder_Spanning2To9Stars_WithSafeBoundsAndPassableHp()
+    {
+        float[] samples = SynthesizeRich30SecondTrack140Bpm();
+        var pipeline = new BeatmapGeneratorPipeline();
+
+        BeatmapGenerationResult result = pipeline.GenerateFromMonoPcm(samples, SampleRate, seed: 42);
+
+        Assert.Equal(8, result.AllBeatmaps.Count);
+        string[] expectedNames = ["Easy", "Normal", "Hard", "Insane", "Expert", "Extra", "Master", "Godmode"];
+
+        double prevSr = 0.0;
+        for (int i = 0; i < result.AllBeatmaps.Count; i++)
+        {
+            Beatmap map = result.AllBeatmaps[i];
+            Assert.Equal(expectedNames[i], map.DifficultyName);
+            Assert.True(map.Objects.Count >= 10, $"{map.DifficultyName} should contain >= 10 objects, got {map.Objects.Count}");
+            Assert.True(double.IsFinite(map.StarRating) && map.StarRating > prevSr,
+                $"Expected strictly increasing SR on {map.DifficultyName}: got {map.StarRating:F2} <= prev {prevSr:F2}");
+
+            // Every object & slider curve strictly inside safe playfield bounds, zero overlaps
+            float radius = DifficultyMetrics.CircleRadiusOsuPx(map.Cs);
+            double prevEnd = -1.0;
+            foreach (HitObject obj in map.Objects)
+            {
+                if (obj is not Spinner)
+                    AssertSafePlayfieldPoint(obj.Position, radius, map.Difficulty, map.DifficultyName);
+                if (prevEnd >= 0.0)
+                    Assert.True(obj.StartTimeMs > prevEnd, $"{map.DifficultyName} overlapping object at {obj.StartTimeMs:F1}ms");
+                prevEnd = System.Math.Max(obj.StartTimeMs, obj.EndTimeMs);
+            }
+
+            double minHp = SimulateIdealSsRun(map);
+            Assert.True(minHp >= 24.5, $"Ideal SS run failed HP check on {map.DifficultyName}: minHp={minHp:F2}");
+
+            _output.WriteLine($"Tier {i + 1} ({map.DifficultyName}): SR={map.StarRating:F2}*, AR={map.Ar:F1}, CS={map.Cs:F1}, Objs={map.Objects.Count}, minHp={minHp:F1}");
+            prevSr = map.StarRating;
+        }
+
+        // First tier near ~2★, top tier reaches 8★–9★+
+        Assert.InRange(result.AllBeatmaps[0].StarRating, 1.4, 2.8);
+        Assert.True(result.AllBeatmaps[^1].StarRating >= 7.8,
+            $"Expected top Godmode tier to reach high 8★–9★ range, got {result.AllBeatmaps[^1].StarRating:F2}★");
+    }
+
+    [Fact]
+    public void OnsetSelector_HighDifficulty_RejectsQuietSectionAndWeakHiHatSpam()
+    {
+        const double frameDurationMs = 10.0;
+        const double durationMs = 12000.0;
+        int frameCount = (int)(durationMs / frameDurationMs);
+
+        var kick = new float[frameCount];
+        var snare = new float[frameCount];
+        var high = new float[frameCount];
+        var perc = new float[frameCount];
+        var macro = new float[frameCount];
+        var sustain = new float[frameCount];
+        var centroid = new float[frameCount];
+        Array.Fill(centroid, 800f);
+
+        // 120 BPM (500ms beat):
+        // [1000..6000ms]: active loud chorus with clean 1/1 beats + continuous weak 1/4 hi-hat fuzz
+        // [6500..11500ms]: quiet breakdown with weak compression ripples (should NOT trigger dense 1/4 spam!)
+        for (int f = 0; f < frameCount; f++)
+            macro[f] = f * frameDurationMs < 6200.0 ? 0.72f : 0.16f;
+
+        for (double t = 1000.0; t <= 6000.0; t += 500.0)
+        {
+            int f = (int)System.Math.Round(t / frameDurationMs);
+            kick[f] = 1.2f;
+            perc[f] = 1.4f;
+        }
+
+        // Weak continuous closed-hat fuzz on 1/4 subdivisions (18% of peak, low prominence ripple)
+        for (double t = 1125.0; t <= 11250.0; t += 125.0)
+        {
+            int f = (int)System.Math.Round(t / frameDurationMs);
+            if (kick[f] <= 0f)
+            {
+                high[f] = 0.20f;
+                high[System.Math.Max(0, f - 1)] = 0.16f;
+                perc[f] = 0.18f;
+                perc[System.Math.Max(0, f - 1)] = 0.15f;
+            }
+        }
+
+        var features = new SpectralFeatures
+        {
+            SampleRate = SampleRate,
+            HopSize = 441,
+            FrameDurationMs = frameDurationMs,
+            FrameCount = frameCount,
+            DurationMs = durationMs,
+            KickFlux = kick,
+            SnareFlux = snare,
+            HighFlux = high,
+            MelodyFlux = new float[frameCount],
+            CombinedPercussiveNovelty = perc,
+            HarmonicCentroidHz = centroid,
+            HarmonicSustain = sustain,
+            MacroEnergy2s = macro,
+            MacroEnergy8s = macro,
+            ChorusPreviewTimeMs = 2000.0
+        };
+
+        var tempo = new TempoAnalysisResult
+        {
+            TimingPoints = [new TimingPoint(0.0, 500.0)],
+            PrimaryBpm = 120.0,
+            MinBpm = 120.0,
+            MaxBpm = 120.0
+        };
+
+        var selector = new OnsetSelector();
+        List<SelectedNoteEvent> hardEvents = selector.Select(features, tempo, DifficultyPreset.Hard);
+
+        int quietSpamCount = hardEvents.Count(e => e.TimeMs >= 6500.0);
+        Assert.True(quietSpamCount <= 1, $"Expected quiet breakdown to reject weak ripples, got {quietSpamCount} phantom notes.");
+        Assert.True(hardEvents.Count <= 14, $"Expected clean beat hits without weak 1/4 hi-hat spam, got {hardEvents.Count} notes.");
+    }
 }

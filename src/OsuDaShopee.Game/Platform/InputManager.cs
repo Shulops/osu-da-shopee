@@ -80,8 +80,8 @@ public sealed class InputManager
 
         if (_activeRawInput)
             Raylib.EnableCursor();
-        else
-            Raylib.ShowCursor();
+
+        Raylib.HideCursor();
 
         int mx = (int)MathF.Round(VirtualCursorScreenPos.X);
         int my = (int)MathF.Round(VirtualCursorScreenPos.Y);

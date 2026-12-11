@@ -1,5 +1,7 @@
 using System.Numerics;
+using OsuDaShopee.Game.Platform;
 using OsuDaShopee.Game.Rendering;
+using OsuDaShopee.Game.UI;
 using Raylib_cs;
 
 namespace OsuDaShopee.Game.Screens;
@@ -14,14 +16,16 @@ public sealed class ScreenManager
     private const double FadeInDurationSec = 0.16;
 
     private readonly ThemeManager _themes;
+    private readonly InputManager? _input;
     private IGameScreen? _pendingScreen;
     private TransitionPhase _phase = TransitionPhase.Idle;
     private double _phaseElapsedSec;
 
-    public ScreenManager(ThemeManager themes)
+    public ScreenManager(ThemeManager themes, InputManager? input = null)
     {
         ArgumentNullException.ThrowIfNull(themes);
         _themes = themes;
+        _input = input;
     }
 
     public IGameScreen? CurrentScreen { get; private set; }
@@ -132,19 +136,36 @@ public sealed class ScreenManager
         CurrentScreen?.Render();
         ActiveOverlay?.Render();
 
-        if (_phase == TransitionPhase.Idle)
-            return;
+        if (_phase != TransitionPhase.Idle)
+        {
+            float t = _phase == TransitionPhase.FadeOut
+                ? (float)Math.Clamp(_phaseElapsedSec / FadeOutDurationSec, 0.0, 1.0)
+                : 1f - (float)Math.Clamp(_phaseElapsedSec / FadeInDurationSec, 0.0, 1.0);
 
-        float t = _phase == TransitionPhase.FadeOut
-            ? (float)Math.Clamp(_phaseElapsedSec / FadeOutDurationSec, 0.0, 1.0)
-            : 1f - (float)Math.Clamp(_phaseElapsedSec / FadeInDurationSec, 0.0, 1.0);
+            float eased = t * t * (3f - 2f * t);
+            if (eased > 0.002f)
+            {
+                Color fadeColor = UiTheme.WithAlpha(_themes.Current.BackgroundBase, eased);
+                Raylib.DrawRectangle(0, 0, Math.Max(1, Raylib.GetScreenWidth()), Math.Max(1, Raylib.GetScreenHeight()), fadeColor);
+            }
+        }
 
-        float eased = t * t * (3f - 2f * t);
-        if (eased <= 0.002f)
-            return;
+        // Render crisp software UI cursor in all non-gameplay screens/overlays so borderless fullscreen
+        // NEVER suffers from an invisible Windows/NVIDIA hardware cursor!
+        if (_input is not null && !_input.IsInGameplayMode)
+        {
+            if (!Raylib.IsCursorHidden())
+                Raylib.HideCursor();
 
-        Color fadeColor = UiTheme.WithAlpha(_themes.Current.BackgroundBase, eased);
-        Raylib.DrawRectangle(0, 0, Math.Max(1, Raylib.GetScreenWidth()), Math.Max(1, Raylib.GetScreenHeight()), fadeColor);
+            Vector2 mouse = Raylib.GetMousePosition();
+            int screenW = Math.Max(1, Raylib.GetScreenWidth());
+            int screenH = Math.Max(1, Raylib.GetScreenHeight());
+            bool inBounds = mouse.X >= 0f && mouse.Y >= 0f && mouse.X <= screenW && mouse.Y <= screenH;
+            if (Raylib.IsCursorOnScreen() || (Raylib.IsWindowFocused() && inBounds))
+            {
+                UiPrimitives.DrawMenuCursor(mouse, _themes.Current, Raylib.IsMouseButtonDown(MouseButton.Left));
+            }
+        }
     }
 
     public void Shutdown()

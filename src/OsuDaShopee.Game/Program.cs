@@ -98,7 +98,7 @@ internal static class Program
             }
             var cursorTrail = new CursorTrailRenderer();
             var input = new InputManager();
-            screens = new ScreenManager(themes);
+            screens = new ScreenManager(themes, input);
 
             var importBrowser = new ImportBrowserOverlay(themes, fonts, audio);
 
@@ -246,7 +246,7 @@ internal static class Program
             skins = new OsuSkinManager(skinStore, audio, sliders, skinDir);
             var cursorTrail = new CursorTrailRenderer();
             var input = new InputManager();
-            screens = new ScreenManager(themes);
+            screens = new ScreenManager(themes, input);
 
             var importBrowser = new ImportBrowserOverlay(themes, fonts, audio);
             var settingsOverlay = new SettingsOverlay(
