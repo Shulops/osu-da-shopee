@@ -377,6 +377,190 @@ public class BeatmapGeneratorTests
         }
     }
 
+    [Fact]
+    public void OnsetSelector_IsolatedQuarterSyncopation_DoesNotLeakIsStreamStep_WhileTrueBurstsMarkStream()
+    {
+        const double frameDurationMs = 10.0;
+        const double durationMs = 10000.0;
+        int frameCount = (int)(durationMs / frameDurationMs);
+
+        var kick = new float[frameCount];
+        var high = new float[frameCount];
+        var perc = new float[frameCount];
+        var macro = new float[frameCount];
+        var sustain = new float[frameCount];
+        var centroid = new float[frameCount];
+        Array.Fill(macro, 0.7f);
+        Array.Fill(centroid, 800f);
+
+        // 120 BPM (500 ms/beat)
+        // Standalone beats at 1000, 1500, 2000; isolated 1/4-beat syncopation at 2375 ms (runLen = 1)
+        // Two-note 1/4-beat pair at 4000, 4125 ms (runLen = 2 < 3)
+        // True 10-note 1/4-beat burst at [6000..7125 ms]
+        double[] kickTimes = [1000, 1500, 2000, 3000, 3500, 4000, 5000, 5500, 8000, 8500, 9000];
+        foreach (double t in kickTimes)
+        {
+            int f = (int)System.Math.Round(t / frameDurationMs);
+            kick[f] = 1.0f;
+            perc[f] = 1.4f;
+        }
+
+        double[] isolatedQuarterTimes = [2375, 4125];
+        foreach (double t in isolatedQuarterTimes)
+        {
+            int f = (int)System.Math.Round(t / frameDurationMs);
+            high[f] = 1.1f;
+            perc[f] = 1.2f;
+        }
+
+        for (int b = 0; b < 10; b++)
+        {
+            double t = 6000.0 + b * 125.0;
+            int f = (int)System.Math.Round(t / frameDurationMs);
+            high[f] = 1.1f;
+            perc[f] = 1.2f;
+        }
+
+        var features = new SpectralFeatures
+        {
+            SampleRate = SampleRate,
+            HopSize = 441,
+            FrameDurationMs = frameDurationMs,
+            FrameCount = frameCount,
+            DurationMs = durationMs,
+            KickFlux = kick,
+            SnareFlux = new float[frameCount],
+            HighFlux = high,
+            MelodyFlux = new float[frameCount],
+            CombinedPercussiveNovelty = perc,
+            HarmonicCentroidHz = centroid,
+            HarmonicSustain = sustain,
+            MacroEnergy2s = macro,
+            MacroEnergy8s = macro,
+            ChorusPreviewTimeMs = 5000.0
+        };
+
+        var tempo = new TempoAnalysisResult
+        {
+            TimingPoints = [new TimingPoint(0.0, 500.0)],
+            PrimaryBpm = 120.0,
+            MinBpm = 120.0,
+            MaxBpm = 120.0
+        };
+
+        var selector = new OnsetSelector();
+        List<SelectedNoteEvent> events = selector.Select(features, tempo, DifficultyPreset.Hard);
+
+        SelectedNoteEvent isolated = Assert.Single(events, e => System.Math.Abs(e.TimeMs - 2375.0) < 1e-3);
+        Assert.False(isolated.IsStreamStep, "Standalone 1/4-beat syncopation must have IsStreamStep == false.");
+
+        SelectedNoteEvent pairLead = Assert.Single(events, e => System.Math.Abs(e.TimeMs - 4000.0) < 1e-3);
+        SelectedNoteEvent pairFollow = Assert.Single(events, e => System.Math.Abs(e.TimeMs - 4125.0) < 1e-3);
+        Assert.False(pairLead.IsStreamStep, "2-note 1/4 pair (< 3 notes) must have IsStreamStep == false.");
+        Assert.False(pairFollow.IsStreamStep, "2-note 1/4 pair (< 3 notes) must have IsStreamStep == false.");
+
+        var burstEvents = events.Where(e => e.TimeMs >= 6000.0 && e.TimeMs <= 7200.0).ToList();
+        Assert.Contains(burstEvents, e => e.IsStreamStep);
+
+        int maxRun = 0;
+        int curRun = 0;
+        foreach (SelectedNoteEvent ev in burstEvents)
+        {
+            if (ev.IsStreamStep)
+            {
+                curRun++;
+                if (curRun > maxRun)
+                    maxRun = curRun;
+            }
+            else
+            {
+                curRun = 0;
+            }
+        }
+        Assert.InRange(maxRun, 3, 7);
+    }
+
+    [Fact]
+    public void OnsetSelector_Fast195BpmHalfBeatPhrase_NotMisclassifiedAsStreamOrTruncated()
+    {
+        // 195 BPM -> beat = 307.692 ms, 1/2 beat = 153.846 ms (< 165 ms!)
+        const double bpm = 195.0;
+        double beatMs = 60000.0 / bpm;
+        double halfBeatMs = beatMs * 0.5;
+        const double frameDurationMs = 8.0;
+        const double durationMs = 8000.0;
+        int frameCount = (int)(durationMs / frameDurationMs);
+
+        var kick = new float[frameCount];
+        var snare = new float[frameCount];
+        var perc = new float[frameCount];
+        var macro = new float[frameCount];
+        var sustain = new float[frameCount];
+        var centroid = new float[frameCount];
+        Array.Fill(centroid, 800f);
+
+        const int halfBeatCount = 20;
+        const double startTimeMs = 1000.0;
+        int phraseStartFrame = System.Math.Max(0, (int)System.Math.Round((startTimeMs - 200.0) / frameDurationMs));
+        int phraseEndFrame = System.Math.Min(frameCount - 1, (int)System.Math.Round((startTimeMs + halfBeatCount * halfBeatMs + 200.0) / frameDurationMs));
+        for (int f = phraseStartFrame; f <= phraseEndFrame; f++)
+            macro[f] = 0.75f;
+        for (int i = 0; i < halfBeatCount; i++)
+        {
+            double t = startTimeMs + i * halfBeatMs;
+            int f = (int)System.Math.Round(t / frameDurationMs);
+            if ((i & 1) == 0)
+            {
+                kick[f] = 1.0f;
+                perc[f] = 1.4f;
+            }
+            else
+            {
+                snare[f] = 1.0f;
+                perc[f] = 1.1f;
+            }
+        }
+
+        var features = new SpectralFeatures
+        {
+            SampleRate = SampleRate,
+            HopSize = 352,
+            FrameDurationMs = frameDurationMs,
+            FrameCount = frameCount,
+            DurationMs = durationMs,
+            KickFlux = kick,
+            SnareFlux = snare,
+            HighFlux = new float[frameCount],
+            MelodyFlux = new float[frameCount],
+            CombinedPercussiveNovelty = perc,
+            HarmonicCentroidHz = centroid,
+            HarmonicSustain = sustain,
+            MacroEnergy2s = macro,
+            MacroEnergy8s = macro,
+            ChorusPreviewTimeMs = 3000.0
+        };
+
+        var tempo = new TempoAnalysisResult
+        {
+            TimingPoints = [new TimingPoint(startTimeMs, beatMs)],
+            PrimaryBpm = bpm,
+            MinBpm = bpm,
+            MaxBpm = bpm
+        };
+
+        var selector = new OnsetSelector();
+        List<SelectedNoteEvent> events = selector.Select(features, tempo, DifficultyPreset.Hard);
+
+        Assert.Equal(halfBeatCount, events.Count);
+        Assert.All(events, ev => Assert.False(ev.IsStreamStep, $"195 BPM 1/2-beat note at {ev.TimeMs:F1}ms was misclassified as IsStreamStep."));
+
+        for (int i = 1; i < events.Count; i++)
+        {
+            double dt = events[i].TimeMs - events[i - 1].TimeMs;
+            Assert.InRange(dt, halfBeatMs - 2.0, halfBeatMs + 2.0);
+        }
+    }
+
     private static void AssertBoundsAndSpeedCaps(Beatmap map, double maxSpeedOsuPxPerMs)
     {
         float radius = DifficultyMetrics.CircleRadiusOsuPx(map.Cs);

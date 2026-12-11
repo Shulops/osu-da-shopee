@@ -425,6 +425,7 @@ public sealed class OnsetSelector
             double finalTimeMs;
             float subWeight;
             bool isQuarterStep = false;
+            bool isOffGrid = false;
 
             int frame = System.Math.Clamp(peak.Frame, 0, kick.Length - 1);
             float localKick = MaxNeighborhood(kick, frame, 1);
@@ -478,6 +479,7 @@ public sealed class OnsetSelector
 
                 finalTimeMs = peak.TimeMs;
                 subWeight = 0.92f;
+                isOffGrid = true;
             }
 
             float kBand = MaxNeighborhood(kick, frame, 1) * kickGain;
@@ -494,7 +496,8 @@ public sealed class OnsetSelector
                 peak.Strength,
                 peak.Strength * subWeight,
                 band,
-                isQuarterStep));
+                isQuarterStep,
+                isOffGrid));
         }
 
         return snapped;
@@ -613,11 +616,8 @@ public sealed class OnsetSelector
         {
             SnappedPeak curr = chronological[i];
             SnappedPeak prev = capped[^1];
-            TimingPoint tp = TimingPointUtility.GetAt(timingPoints, curr.TimeMs);
-            double streamGapThreshold = System.Math.Max(tp.BeatLengthMs * 0.34, 165.0);
-            double dt = curr.TimeMs - prev.TimeMs;
 
-            if (dt <= streamGapThreshold)
+            if (IsQuarterBurstStep(prev, curr, timingPoints))
             {
                 if (burstRunCount >= MaxHardBurstLength || requirePostBurstIsolation)
                 {
@@ -643,14 +643,9 @@ public sealed class OnsetSelector
         while (runStart < result.Count)
         {
             int runEnd = runStart;
-            while (runEnd + 1 < result.Count)
+            while (runEnd + 1 < result.Count && IsQuarterBurstStep(result[runEnd], result[runEnd + 1], timingPoints))
             {
-                TimingPoint tp = TimingPointUtility.GetAt(timingPoints, result[runEnd + 1].TimeMs);
-                double streamGapThreshold = System.Math.Max(tp.BeatLengthMs * 0.34, 165.0);
-                if (result[runEnd + 1].TimeMs - result[runEnd].TimeMs <= streamGapThreshold)
-                    runEnd++;
-                else
-                    break;
+                runEnd++;
             }
 
             int runLen = runEnd - runStart + 1;
@@ -664,6 +659,18 @@ public sealed class OnsetSelector
         }
 
         return result;
+    }
+
+    private static bool IsQuarterBurstStep(SnappedPeak prev, SnappedPeak curr, List<TimingPoint> timingPoints)
+    {
+        TimingPoint tpPrev = TimingPointUtility.GetAt(timingPoints, prev.TimeMs);
+        TimingPoint tpCurr = TimingPointUtility.GetAt(timingPoints, curr.TimeMs);
+        double beatMs = System.Math.Min(tpPrev.BeatLengthMs, tpCurr.BeatLengthMs);
+        double dt = curr.TimeMs - prev.TimeMs;
+        if (dt <= 0.0 || dt > beatMs * 0.34)
+            return false;
+
+        return prev.IsQuarterStep || curr.IsQuarterStep || prev.IsOffGrid || curr.IsOffGrid;
     }
 
     private static List<SelectedNoteEvent> BuildFinalEvents(
@@ -1077,6 +1084,14 @@ public sealed class OnsetSelector
     }
 
     private readonly record struct CandidatePeak(double TimeMs, int Frame, float Strength);
-    private readonly record struct SnappedPeak(double TimeMs, int Frame, float Strength, float Priority, DominantBand Band, bool IsStreamStep = false);
+    private readonly record struct SnappedPeak(
+        double TimeMs,
+        int Frame,
+        float Strength,
+        float Priority,
+        DominantBand Band,
+        bool IsQuarterStep,
+        bool IsOffGrid,
+        bool IsStreamStep = false);
     private readonly record struct SpinnerCandidate(double StartTimeMs, double EndTimeMs, float Energy01);
 }
