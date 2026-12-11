@@ -27,7 +27,7 @@ Jogo de ritmo desktop standalone para Windows inspirado em **osu!standard**, des
 
 ```powershell
 # Clonar o repositório
-git clone <URL_DO_REPOSITORIO>
+git clone https://github.com/Shulops/osu-da-shopee.git
 cd osu-da-shopee
 
 # Compilar em Release
