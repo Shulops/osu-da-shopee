@@ -1740,7 +1740,11 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         if (activeMap is not null)
             px += DrawInfoPill(px, pillsY, $"★ {activeMap.StarRating:F2}", GetStarTierColor(activeMap.StarRating, theme), theme) + 8f;
         string modeTag = entry.IsBuiltInDemo ? "DEMO" : (entry.Metadata.IsImportedOsu ? "MAPA OSU!" : $"IA DSP v{entry.Metadata.GeneratorVersion}");
-        DrawInfoPill(px, pillsY, modeTag, theme.EasyColor, theme);
+        px += DrawInfoPill(px, pillsY, modeTag, theme.EasyColor, theme) + 8f;
+        if (entry.IsCurrentGenerationFavorited)
+        {
+            DrawInfoPill(px, pillsY, "★ FAVORITO", new Color(250, 204, 21, 255), theme);
+        }
 
         if (pbW > 0f)
             RenderPersonalBestShowcase(pbRect, activeBest, activeMap, theme);
@@ -1919,19 +1923,22 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 blocked);
         }
 
-        // 6. Sleek Bottom Action Dock: Regenerate/Update + Active Skin Quick Pill + Hero PLAY Button
-        float regenW = Math.Clamp(innerW * 0.21f, 140f, 196f);
-        float playW = Math.Clamp(innerW * 0.30f, 200f, 275f);
+        // 6. Sleek Bottom Action Dock: Regenerate/Update + Favorite/Restore Generation + Active Skin Quick Pill + Hero PLAY Button
+        bool isProceduralMp3 = !entry.IsBuiltInDemo && !entry.Metadata.IsImportedOsu;
+        float regenW = isProceduralMp3
+            ? Math.Clamp(innerW * 0.145f, 130f, 176f)
+            : Math.Clamp(innerW * 0.18f, 140f, 192f);
+        float playW = Math.Clamp(innerW * 0.25f, 188f, 256f);
 
         Rectangle regenRect = new(innerX, actionY, regenW, btnH);
-        bool canRegen = !blocked && !entry.IsBuiltInDemo && !entry.Metadata.IsImportedOsu;
-        bool needsUpgrade = !entry.IsBuiltInDemo && !entry.Metadata.IsImportedOsu
+        bool canRegen = !blocked && isProceduralMp3;
+        bool needsUpgrade = isProceduralMp3
             && entry.Metadata.GeneratorVersion < BeatmapGeneratorPipeline.CurrentGeneratorVersion;
         string regenLabel = entry.IsBuiltInDemo
             ? "Demo Fixo"
             : (entry.Metadata.IsImportedOsu
                 ? "Mapa Oficial osu!"
-                : (needsUpgrade ? $"Atualizar Mapa (v{BeatmapGeneratorPipeline.CurrentGeneratorVersion})" : "Novo Layout"));
+                : (needsUpgrade ? $"Atualizar (v{BeatmapGeneratorPipeline.CurrentGeneratorVersion})" : "Novo Layout"));
         if (UiPrimitives.DrawButton(
                 regenRect,
                 regenLabel,
@@ -1941,20 +1948,91 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 isSelected: needsUpgrade,
                 accentOverride: needsUpgrade ? theme.SecondaryAccent : null,
                 audio: _audio,
-                fontSize: 15,
+                fontSize: 14,
                 enabled: canRegen) && canRegen)
         {
             StartRegeneratePipeline(entry);
         }
 
-        // Middle quick info: Active Skin clickable badge + shortcut hint
-        float midX = regenRect.X + regenW + 14f;
-        float midW = MathF.Max(0f, (innerX + innerW - playW - 14f) - midX);
-        if (midW >= 180f)
+        float nextDockX = regenRect.X + regenW + 10f;
+        float dockMaxRight = innerX + innerW - playW - 12f;
+
+        if (isProceduralMp3)
+        {
+            Color goldAccent = theme.IsLightMode ? new Color(180, 120, 10, 255) : new Color(250, 204, 21, 255);
+            bool isFavNow = entry.IsCurrentGenerationFavorited;
+            float favW = Math.Clamp(innerW * 0.13f, 122f, 152f);
+            Rectangle favRect = new(nextDockX, actionY, favW, btnH);
+            string favLabel = isFavNow ? "★ Favoritado" : "★ Favoritar";
+
+            if (UiPrimitives.DrawButton(
+                    favRect,
+                    favLabel,
+                    _fonts,
+                    theme,
+                    isPrimary: false,
+                    isSelected: isFavNow,
+                    accentOverride: goldAccent,
+                    audio: _audio,
+                    fontSize: 14,
+                    enabled: !blocked) && !blocked)
+            {
+                if (isFavNow)
+                {
+                    ShowToast("Esta geração já é a sua favorita!", isError: false);
+                }
+                else if (_store.SaveFavoriteGeneration(entry))
+                {
+                    ShowToast("Geração atual favoritada! Pode testar novos layouts sem medo.", isError: false);
+                }
+            }
+
+            nextDockX = favRect.X + favW + 10f;
+
+            // Show instant 1-click "Voltar Favorito" button whenever a different layout was generated!
+            if (entry.HasFavoriteGeneration && !isFavNow && dockMaxRight - nextDockX >= 140f)
+            {
+                float restoreW = Math.Clamp(innerW * 0.145f, 138f, 174f);
+                Rectangle restoreRect = new(nextDockX, actionY, restoreW, btnH);
+                if (UiPrimitives.DrawButton(
+                        restoreRect,
+                        "← Voltar Favorito",
+                        _fonts,
+                        theme,
+                        isPrimary: false,
+                        isSelected: true,
+                        accentOverride: theme.PrimaryAccent,
+                        audio: _audio,
+                        fontSize: 13,
+                        enabled: !blocked) && !blocked)
+                {
+                    if (_store.RestoreFavoriteGeneration(entry))
+                    {
+                        IReadOnlyList<Beatmap> restoredMaps = entry.GetOrderedBeatmaps();
+                        _selectedBeatmapIndex = Math.Clamp(_selectedBeatmapIndex, 0, Math.Max(0, restoredMaps.Count - 1));
+                        if (restoredMaps.Count > 0)
+                            _selectedDifficulty = restoredMaps[_selectedBeatmapIndex].Difficulty;
+                        ShowToast("Geração favorita restaurada!", isError: false);
+                    }
+                    else
+                    {
+                        ShowToast("Não foi possível restaurar o favorito salvo.", isError: true);
+                    }
+                }
+
+                nextDockX = restoreRect.X + restoreW + 10f;
+            }
+        }
+
+        // Middle quick info: Active Skin clickable badge + shortcut hint (responsive!)
+        float midX = nextDockX;
+        float midW = MathF.Max(0f, dockMaxRight - midX);
+        if (midW >= 150f)
         {
             string skinName = _skins?.ActiveDisplayName ?? "Padrão";
-            string skinText = _fonts.TruncateWithEllipsis($"Skin: {skinName}", 13, midW - 16f, bold: true);
-            Rectangle skinBtn = new(midX, actionY + 8f, MathF.Min(midW, 250f), 40f);
+            float skinW = MathF.Min(midW, 218f);
+            string skinText = _fonts.TruncateWithEllipsis($"Skin: {skinName}", 13, skinW - 18f, bold: true);
+            Rectangle skinBtn = new(midX, actionY + 8f, skinW, 40f);
             if (UiPrimitives.DrawButton(
                     skinBtn,
                     skinText,
@@ -1970,7 +2048,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             }
 
             float remainW = midW - skinBtn.Width - 12f;
-            if (remainW >= 145f)
+            if (remainW >= 155f)
             {
                 _fonts.DrawText(
                     "Enter: Jogar  •  Ctrl+O: Config",

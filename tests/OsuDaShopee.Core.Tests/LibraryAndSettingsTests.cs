@@ -389,4 +389,106 @@ public class LibraryAndSettingsTests
                 Directory.Delete(tempRoot, recursive: true);
         }
     }
+
+    [Fact]
+    public void LibraryStore_FavoriteGeneration_SavesPersistsAndRestoresExactLayoutAfterRegenerate()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"OsuDaShopee_FavGen_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+
+        try
+        {
+            string sourceMp3 = Path.Combine(tempRoot, "fav_song.mp3");
+            File.WriteAllBytes(sourceMp3, "DUMMY-MP3-FAV"u8.ToArray());
+
+            var metadata = new BeatmapSetMetadata
+            {
+                Title = "Favorite Layout Test",
+                Artist = "DSP v4",
+                DurationMs = 75_000.0,
+                MinBpm = 140.0,
+                MaxBpm = 140.0,
+                GeneratorVersion = 4
+            };
+
+            Beatmap MakeMap(string id, DifficultyPreset diff, int seed, float circleX, double sr)
+            {
+                Beatmap m = CreateSampleBeatmap(id, diff, 8.0f, 4.0f, seed);
+                m.DifficultyName = diff.ToString();
+                m.StarRating = sr;
+                m.Objects[0].Position = new Vector2(circleX, 200f);
+                return m;
+            }
+
+            var initialClassic = new Dictionary<DifficultyPreset, Beatmap>
+            {
+                [DifficultyPreset.Easy] = MakeMap("e-100", DifficultyPreset.Easy, 100, 111f, 2.0),
+                [DifficultyPreset.Normal] = MakeMap("n-100", DifficultyPreset.Normal, 100, 122f, 3.0),
+                [DifficultyPreset.Hard] = MakeMap("h-100", DifficultyPreset.Hard, 100, 133f, 4.0)
+            };
+            var initialLadder = new List<Beatmap>
+            {
+                MakeMap("t1-100", DifficultyPreset.Easy, 100, 111f, 2.0),
+                MakeMap("t2-100", DifficultyPreset.Normal, 100, 122f, 3.0),
+                MakeMap("t3-100", DifficultyPreset.Hard, 100, 133f, 4.0),
+                MakeMap("t4-100", DifficultyPreset.Hard, 100, 144f, 5.0)
+            };
+
+            var store = new LibraryStore(tempRoot);
+            LibrarySongEntry saved = store.SaveImportedSong(sourceMp3, metadata, null, initialClassic, initialLadder);
+
+            Assert.False(saved.HasFavoriteGeneration);
+            Assert.False(saved.IsCurrentGenerationFavorited);
+
+            // 1. Favorite generation seed=100
+            Assert.True(store.SaveFavoriteGeneration(saved));
+            Assert.True(saved.HasFavoriteGeneration);
+            Assert.True(saved.IsCurrentGenerationFavorited);
+            Assert.Equal(100, saved.FavoriteGenerationSeed);
+
+            // 2. Regenerate a brand new layout seed=999
+            var newClassic = new Dictionary<DifficultyPreset, Beatmap>
+            {
+                [DifficultyPreset.Easy] = MakeMap("e-999", DifficultyPreset.Easy, 999, 311f, 2.1),
+                [DifficultyPreset.Normal] = MakeMap("n-999", DifficultyPreset.Normal, 999, 322f, 3.1),
+                [DifficultyPreset.Hard] = MakeMap("h-999", DifficultyPreset.Hard, 999, 333f, 4.1)
+            };
+            var newLadder = new List<Beatmap>
+            {
+                MakeMap("t1-999", DifficultyPreset.Easy, 999, 311f, 2.1),
+                MakeMap("t2-999", DifficultyPreset.Normal, 999, 322f, 3.1),
+                MakeMap("t3-999", DifficultyPreset.Hard, 999, 333f, 4.1),
+                MakeMap("t4-999", DifficultyPreset.Hard, 999, 344f, 5.1)
+            };
+            store.SaveRegeneratedBeatmaps(saved, newClassic, newLadder);
+
+            Assert.True(saved.HasFavoriteGeneration);
+            Assert.False(saved.IsCurrentGenerationFavorited);
+            Assert.Equal(344f, saved.GetOrderedBeatmaps()[3].Objects[0].Position.X);
+
+            // 3. Reload from disk (simulating app restart!) and confirm favorite persists while new layout is active
+            LibrarySongEntry reloaded = Assert.Single(store.LoadAllSongs());
+            Assert.True(reloaded.HasFavoriteGeneration);
+            Assert.Equal(100, reloaded.FavoriteGenerationSeed);
+            Assert.False(reloaded.IsCurrentGenerationFavorited);
+            Assert.Equal(999, reloaded.GetOrderedBeatmaps()[0].Seed);
+
+            // 4. Restore favorite generation in 1 click -> exact seed=100 coordinates return!
+            Assert.True(store.RestoreFavoriteGeneration(reloaded));
+            Assert.True(reloaded.IsCurrentGenerationFavorited);
+            Assert.Equal(100, reloaded.GetOrderedBeatmaps()[0].Seed);
+            Assert.Equal(144f, reloaded.GetOrderedBeatmaps()[3].Objects[0].Position.X);
+
+            // 5. Reload again to confirm restored layout persisted to disk
+            LibrarySongEntry reloadedAfterRestore = Assert.Single(store.LoadAllSongs());
+            Assert.True(reloadedAfterRestore.IsCurrentGenerationFavorited);
+            Assert.Equal(100, reloadedAfterRestore.GetOrderedBeatmaps()[0].Seed);
+            Assert.Equal(144f, reloadedAfterRestore.GetOrderedBeatmaps()[3].Objects[0].Position.X);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
 }

@@ -16,6 +16,20 @@ public sealed class LibrarySongEntry
     public Dictionary<DifficultyPreset, PlayScoreRecord> BestScores { get; set; } = new();
     public Dictionary<string, PlayScoreRecord> BestScoresById { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool IsBuiltInDemo { get; init; }
+    public bool HasFavoriteGeneration { get; set; }
+    public int? FavoriteGenerationSeed { get; set; }
+
+    public bool IsCurrentGenerationFavorited
+    {
+        get
+        {
+            if (!HasFavoriteGeneration || FavoriteGenerationSeed is not { } favSeed)
+                return false;
+
+            IReadOnlyList<Beatmap> maps = GetOrderedBeatmaps();
+            return maps.Count > 0 && maps[0].Seed == favSeed;
+        }
+    }
 
     public IReadOnlyList<Beatmap> GetOrderedBeatmaps()
     {
@@ -59,6 +73,7 @@ public sealed class LibraryStore
     private const string ScoresByIdFileName = "scores-by-id.json";
     private const string OsuBeatmapsFileName = "osu-beatmaps.json";
     private const string GeneratedAllBeatmapsFileName = "generated-beatmaps.json";
+    private const string FavoriteGenerationFileName = "favorite-generation.json";
 
     public LibraryStore(string rootDir)
     {
@@ -332,6 +347,78 @@ public sealed class LibraryStore
         }
     }
 
+    public bool SaveFavoriteGeneration(LibrarySongEntry entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+
+        if (entry.IsBuiltInDemo || entry.Metadata.IsImportedOsu || string.IsNullOrWhiteSpace(entry.FolderPath))
+            return false;
+
+        IReadOnlyList<Beatmap> ordered = entry.GetOrderedBeatmaps();
+        if (ordered.Count == 0 && entry.Beatmaps.Count == 0)
+            return false;
+
+        int seed = ordered.Count > 0 ? ordered[0].Seed : entry.Beatmaps.Values.First().Seed;
+        var snapshot = new FavoriteBeatmapSnapshot
+        {
+            Seed = seed,
+            GeneratorVersion = entry.Metadata.GeneratorVersion,
+            SavedAtUtc = DateTime.UtcNow,
+            Beatmaps = new Dictionary<DifficultyPreset, Beatmap>(entry.Beatmaps),
+            AllBeatmaps = new List<Beatmap>(ordered)
+        };
+
+        Directory.CreateDirectory(entry.FolderPath);
+        WriteTextAtomic(
+            Path.Combine(entry.FolderPath, FavoriteGenerationFileName),
+            JsonSerializer.Serialize(snapshot, BeatmapJson.Options));
+
+        entry.HasFavoriteGeneration = true;
+        entry.FavoriteGenerationSeed = seed;
+        return true;
+    }
+
+    public bool RestoreFavoriteGeneration(LibrarySongEntry entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+
+        if (entry.IsBuiltInDemo || entry.Metadata.IsImportedOsu || string.IsNullOrWhiteSpace(entry.FolderPath))
+            return false;
+
+        string favPath = Path.Combine(entry.FolderPath, FavoriteGenerationFileName);
+        if (!File.Exists(favPath))
+        {
+            entry.HasFavoriteGeneration = false;
+            entry.FavoriteGenerationSeed = null;
+            return false;
+        }
+
+        try
+        {
+            string json = File.ReadAllText(favPath, Encoding.UTF8);
+            FavoriteBeatmapSnapshot? snapshot = JsonSerializer.Deserialize<FavoriteBeatmapSnapshot>(json, BeatmapJson.Options);
+            if (snapshot is null || (snapshot.Beatmaps.Count == 0 && snapshot.AllBeatmaps.Count == 0))
+                return false;
+
+            var restoredClassic = snapshot.Beatmaps.Count > 0
+                ? new Dictionary<DifficultyPreset, Beatmap>(snapshot.Beatmaps)
+                : snapshot.AllBeatmaps.GroupBy(b => b.Difficulty).ToDictionary(g => g.Key, g => g.First());
+
+            if (snapshot.GeneratorVersion > 0)
+                entry.Metadata.GeneratorVersion = snapshot.GeneratorVersion;
+
+            SaveRegeneratedBeatmaps(entry, restoredClassic, snapshot.AllBeatmaps.Count > 0 ? snapshot.AllBeatmaps : null);
+
+            entry.HasFavoriteGeneration = true;
+            entry.FavoriteGenerationSeed = snapshot.Seed;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public bool SaveBestScoreById(LibrarySongEntry entry, Beatmap beatmap, PlayScoreRecord score)
     {
         ArgumentNullException.ThrowIfNull(entry);
@@ -478,6 +565,7 @@ public sealed class LibraryStore
 
             Dictionary<DifficultyPreset, PlayScoreRecord> scores = LoadScoresFile(Path.Combine(folderPath, ScoresFileName));
             Dictionary<string, PlayScoreRecord> scoresById = LoadScoresByIdFile(Path.Combine(folderPath, ScoresByIdFileName));
+            (bool hasFavorite, int? favoriteSeed) = TryReadFavoriteGenerationMeta(Path.Combine(folderPath, FavoriteGenerationFileName));
 
             return new LibrarySongEntry
             {
@@ -489,12 +577,34 @@ public sealed class LibraryStore
                 AllBeatmaps = allBeatmaps,
                 BestScores = scores,
                 BestScoresById = scoresById,
-                IsBuiltInDemo = false
+                IsBuiltInDemo = false,
+                HasFavoriteGeneration = hasFavorite,
+                FavoriteGenerationSeed = favoriteSeed
             };
         }
         catch
         {
             return null;
+        }
+    }
+
+    private static (bool HasFavorite, int? Seed) TryReadFavoriteGenerationMeta(string path)
+    {
+        if (!File.Exists(path))
+            return (false, null);
+
+        try
+        {
+            using FileStream fs = File.OpenRead(path);
+            using JsonDocument doc = JsonDocument.Parse(fs);
+            if (doc.RootElement.TryGetProperty("Seed", out JsonElement seedElem) && seedElem.TryGetInt32(out int seed))
+                return (true, seed);
+
+            return (true, null);
+        }
+        catch
+        {
+            return (false, null);
         }
     }
 

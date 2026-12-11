@@ -11,7 +11,9 @@ out/
 
 # Runtime app data & imported songs
 Library/
+Skins/
 settings.json
+demo-scores.json
 
 # Superpowers scratch & worktrees
 .superpowers/

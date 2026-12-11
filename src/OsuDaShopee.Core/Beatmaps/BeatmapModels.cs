@@ -169,6 +169,19 @@ public sealed class PlayScoreRecord
 }
 
 /// <summary>
+/// Persisted snapshot of a player's favorited procedural beatmap generation so they can freely
+/// experiment with new layouts and restore their preferred generation in one click.
+/// </summary>
+public sealed class FavoriteBeatmapSnapshot
+{
+    public int Seed { get; set; }
+    public int GeneratorVersion { get; set; }
+    public DateTime SavedAtUtc { get; set; }
+    public Dictionary<DifficultyPreset, Beatmap> Beatmaps { get; set; } = new();
+    public List<Beatmap> AllBeatmaps { get; set; } = new();
+}
+
+/// <summary>
 /// Shared JSON configuration for beatmap models so <see cref="Vector2"/> fields and polymorphic
 /// <see cref="HitObject"/> lists round-trip cleanly.
 /// </summary>
