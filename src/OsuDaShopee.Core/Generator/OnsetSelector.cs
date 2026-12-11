@@ -1,0 +1,1082 @@
+using OsuDaShopee.Core.Beatmaps;
+
+namespace OsuDaShopee.Core.Generator;
+
+public enum RawEventKind
+{
+    Circle,
+    Slider,
+    Spinner
+}
+
+public sealed record SelectedNoteEvent(
+    double TimeMs,
+    double DurationMs,
+    RawEventKind Kind,
+    int Repeats,
+    float Strength,
+    float Energy01,
+    float CentroidHz,
+    HitSoundFlags HitSound,
+    bool IsStreamStep,
+    bool IsPhraseStart);
+
+/// <summary>
+/// Selects difficulty-scaled rhythmic events from HPSS spectral features and dynamic timing points,
+/// snapping to local beat subdivisions and classifying circles, sliders, and plateau spinners.
+/// </summary>
+public sealed class OnsetSelector
+{
+    private const double GridSnapToleranceMs = 28.0;
+    private const double CoalesceToleranceMs = 30.0;
+    private const double PhraseGapThresholdMs = 1200.0;
+    private const int MaxHardBurstLength = 7;
+
+    public List<SelectedNoteEvent> Select(
+        SpectralFeatures features,
+        TempoAnalysisResult tempo,
+        DifficultyPreset difficulty)
+    {
+        ArgumentNullException.ThrowIfNull(features);
+        ArgumentNullException.ThrowIfNull(tempo);
+
+        int n = features.FrameCount;
+        double frameDurationMs = features.FrameDurationMs;
+        double durationMs = features.DurationMs;
+
+        if (n < 2
+            || !double.IsFinite(frameDurationMs)
+            || frameDurationMs <= 0.0
+            || !double.IsFinite(durationMs)
+            || durationMs < 200.0)
+        {
+            return new List<SelectedNoteEvent>();
+        }
+
+        float[] kick = SanitizeArray(features.KickFlux, n, 0f);
+        float[] snare = SanitizeArray(features.SnareFlux, n, 0f);
+        float[] high = SanitizeArray(features.HighFlux, n, 0f);
+        float[] melody = SanitizeArray(features.MelodyFlux, n, 0f);
+        float[] combinedPerc = SanitizeArray(features.CombinedPercussiveNovelty, n, 0f);
+        float[] sustain = SanitizeArray(features.HarmonicSustain, n, 0f);
+        float[] macro2 = SanitizeArray(features.MacroEnergy2s, n, 0f);
+        float[] centroid = SanitizeArray(features.HarmonicCentroidHz, n, 800f);
+
+        float maxKick = MaxValue(kick);
+        float maxSnare = MaxValue(snare);
+        float maxHigh = MaxValue(high);
+        float maxMelody = MaxValue(melody);
+        float maxPerc = MaxValue(combinedPerc);
+        float maxMacro = MaxValue(macro2);
+
+        if (maxPerc < 1e-4f && maxMelody < 1e-4f && maxMacro < 1e-4f)
+            return new List<SelectedNoteEvent>();
+
+        List<TimingPoint> timingPoints = TimingPointUtility.Normalize(tempo.TimingPoints);
+
+        float kickGain = ComputeBandGain(kick, maxKick, maxPerc);
+        float snareGain = ComputeBandGain(snare, maxSnare, maxPerc);
+        float highGain = ComputeBandGain(high, maxHigh, maxPerc);
+        float melodyGain = ComputeBandGain(melody, maxMelody, System.Math.Max(maxPerc, maxMelody));
+
+        // 1. Detect high-energy sparse-percussive plateaus for Spinners before note selection
+        List<SpinnerCandidate> spinners = DetectSpinnerPlateaus(
+            difficulty,
+            n,
+            frameDurationMs,
+            durationMs,
+            combinedPerc,
+            sustain,
+            macro2,
+            timingPoints,
+            maxPerc);
+
+        // 2. Build weighted onset signal per difficulty
+        float[] signal = BuildDifficultySignal(difficulty, n, kick, snare, high, melody, kickGain, snareGain, highGain, melodyGain);
+        float maxSig = MaxValue(signal);
+        if (maxSig < 1e-4f && spinners.Count == 0)
+            return new List<SelectedNoteEvent>();
+
+        float p95Sig = PercentilePositive(signal, 0.95f);
+
+        // 3. Adaptive local peak picking across combined signal and active sub-bands
+        var rawCandidates = new List<CandidatePeak>();
+        CollectAdaptivePeaks(
+            signal,
+            frameDurationMs,
+            durationMs,
+            kStd: difficulty switch
+            {
+                DifficultyPreset.Easy => 1.15f,
+                DifficultyPreset.Normal => 0.65f,
+                DifficultyPreset.Hard => 0.35f,
+                _ => 0.65f
+            },
+            minAbsFloor: difficulty switch
+            {
+                DifficultyPreset.Easy => MathF.Max(0.09f, 0.22f * maxSig),
+                DifficultyPreset.Normal => MathF.Max(0.05f, 0.09f * maxSig),
+                DifficultyPreset.Hard => MathF.Max(0.035f, 0.055f * maxSig),
+                _ => 0.05f
+            },
+            weightMultiplier: 1.0f,
+            rawCandidates);
+
+        if (difficulty != DifficultyPreset.Easy)
+        {
+            float bandK = difficulty == DifficultyPreset.Hard ? 0.38f : 0.72f;
+            float bandFloorFrac = difficulty == DifficultyPreset.Hard ? 0.09f : 0.14f;
+
+            if (snareGain > 0f)
+                CollectAdaptivePeaks(snare, frameDurationMs, durationMs, bandK, MathF.Max(0.05f, bandFloorFrac * maxSnare), snareGain * 0.9f, rawCandidates);
+
+            if (melodyGain > 0f)
+                CollectAdaptivePeaks(melody, frameDurationMs, durationMs, bandK, MathF.Max(0.045f, bandFloorFrac * maxMelody), melodyGain * 0.85f, rawCandidates);
+
+            if (highGain > 0f)
+            {
+                float highK = difficulty == DifficultyPreset.Hard ? 0.32f : 0.82f;
+                float highFloor = difficulty == DifficultyPreset.Hard
+                    ? MathF.Max(0.035f, 0.08f * maxHigh)
+                    : MathF.Max(0.06f, 0.18f * maxHigh);
+                float highWeight = difficulty == DifficultyPreset.Hard ? highGain * 0.95f : highGain * 0.75f;
+                CollectAdaptivePeaks(high, frameDurationMs, durationMs, highK, highFloor, highWeight, rawCandidates);
+            }
+        }
+
+        // 4. Multi-TimingPoint grid snapping (+/- 28 ms) & subdivision filtering
+        var snappedCandidates = SnapAndFilterCandidates(
+            rawCandidates,
+            timingPoints,
+            difficulty,
+            durationMs,
+            frameDurationMs,
+            kick,
+            snare,
+            high,
+            melody,
+            maxKick,
+            p95Sig,
+            kickGain,
+            snareGain,
+            highGain,
+            melodyGain);
+
+        // 5. Coalesce duplicates within 30 ms
+        List<SnappedPeak> coalesced = CoalescePeaks(snappedCandidates);
+
+        // 6. Enforce minimum IOI greedily by priority, avoiding spinners
+        List<SnappedPeak> ioiFiltered = EnforceMinimumIoi(coalesced, spinners, timingPoints, difficulty, macro2);
+
+        // 7. Enforce Hard 1/4-beat burst cap (3..7 consecutive) and mark IsStreamStep
+        if (difficulty == DifficultyPreset.Hard)
+            ioiFiltered = CapHardBurstsAndMarkStreams(ioiFiltered, timingPoints);
+
+        // 8. Merge circles + spinners chronologically, then classify eligible Sliders
+        return BuildFinalEvents(
+            ioiFiltered,
+            spinners,
+            timingPoints,
+            difficulty,
+            durationMs,
+            frameDurationMs,
+            combinedPerc,
+            sustain,
+            macro2,
+            centroid,
+            maxPerc);
+    }
+
+    private static List<SpinnerCandidate> DetectSpinnerPlateaus(
+        DifficultyPreset difficulty,
+        int frameCount,
+        double frameDurationMs,
+        double durationMs,
+        float[] combinedPerc,
+        float[] sustain,
+        float[] macro2,
+        List<TimingPoint> timingPoints,
+        float maxPerc)
+    {
+        var result = new List<SpinnerCandidate>();
+        if (durationMs < 5000.0)
+            return result;
+
+        double minPlateauMs = difficulty == DifficultyPreset.Easy ? 1800.0 : 1500.0;
+        int maxSpinners = difficulty == DifficultyPreset.Easy ? 1 : 2;
+        double minDurationMs = difficulty == DifficultyPreset.Easy ? 1100.0 : 1200.0;
+        double maxDurationMs = difficulty == DifficultyPreset.Easy ? 2200.0 : 3400.0;
+
+        float quietPercCeiling = System.Math.Max(0.08f, 0.18f * maxPerc);
+        int edgeSkipFrames = System.Math.Max(1, (int)System.Math.Round(120.0 / frameDurationMs));
+
+        var rawPlateaus = new List<(int StartFrame, int EndFrame, float Score)>();
+        int runStart = -1;
+
+        for (int t = 0; t < frameCount; t++)
+        {
+            bool highEnergy = macro2[t] >= 0.38f && (sustain[t] >= 0.24f || macro2[t] >= 0.52f);
+            bool quietPerc = combinedPerc[t] <= quietPercCeiling;
+
+            if (highEnergy && quietPerc)
+            {
+                if (runStart < 0)
+                    runStart = t;
+            }
+            else if (runStart >= 0)
+            {
+                EvaluatePlateauRun(runStart, t - 1, frameDurationMs, minPlateauMs, edgeSkipFrames, macro2, sustain, rawPlateaus);
+                runStart = -1;
+            }
+        }
+
+        if (runStart >= 0)
+            EvaluatePlateauRun(runStart, frameCount - 1, frameDurationMs, minPlateauMs, edgeSkipFrames, macro2, sustain, rawPlateaus);
+
+        if (rawPlateaus.Count == 0)
+            return result;
+
+        rawPlateaus.Sort(static (a, b) => b.Score.CompareTo(a.Score));
+
+        foreach ((int startF, int endF, float score) in rawPlateaus)
+        {
+            if (result.Count >= maxSpinners)
+                break;
+
+            double tA = startF * frameDurationMs + 140.0;
+            double tB = endF * frameDurationMs - 140.0;
+            double avail = tB - tA;
+            if (avail < minDurationMs)
+                continue;
+
+            TimingPoint tp = TimingPointUtility.GetAt(timingPoints, tA);
+            double step = tp.BeatLengthMs * 0.5;
+            double k = System.Math.Ceiling((tA - tp.StartTimeMs) / step);
+            double snappedStart = tp.StartTimeMs + k * step;
+            if (snappedStart < tA || snappedStart > tB - minDurationMs)
+                snappedStart = tA;
+
+            double targetDur = System.Math.Clamp(tB - snappedStart, minDurationMs, maxDurationMs);
+            double snappedEnd = System.Math.Min(durationMs - 150.0, snappedStart + targetDur);
+            if (snappedEnd - snappedStart < minDurationMs)
+                continue;
+
+            bool overlapsExisting = false;
+            foreach (SpinnerCandidate existing in result)
+            {
+                if (snappedStart < existing.EndTimeMs + 1500.0 && snappedEnd > existing.StartTimeMs - 1500.0)
+                {
+                    overlapsExisting = true;
+                    break;
+                }
+            }
+
+            if (!overlapsExisting)
+            {
+                result.Add(new SpinnerCandidate(snappedStart, snappedEnd, System.Math.Clamp(score, 0.5f, 1.0f)));
+            }
+        }
+
+        result.Sort(static (a, b) => a.StartTimeMs.CompareTo(b.StartTimeMs));
+        return result;
+    }
+
+    private static void EvaluatePlateauRun(
+        int startF,
+        int endF,
+        double frameDurationMs,
+        double minPlateauMs,
+        int edgeSkipFrames,
+        float[] macro2,
+        float[] sustain,
+        List<(int StartFrame, int EndFrame, float Score)> output)
+    {
+        double spanMs = (endF - startF + 1) * frameDurationMs;
+        if (spanMs < minPlateauMs)
+            return;
+
+        int evalStart = System.Math.Min(endF, startF + edgeSkipFrames);
+        int evalEnd = System.Math.Max(evalStart, endF - edgeSkipFrames);
+        double sum = 0.0;
+        int count = 0;
+        for (int f = evalStart; f <= evalEnd; f++)
+        {
+            sum += 0.6 * macro2[f] + 0.4 * sustain[f];
+            count++;
+        }
+
+        float score = count > 0 ? (float)(sum / count) : 0f;
+        if (score >= 0.38f)
+            output.Add((startF, endF, score));
+    }
+
+    private static float[] BuildDifficultySignal(
+        DifficultyPreset difficulty,
+        int n,
+        float[] kick,
+        float[] snare,
+        float[] high,
+        float[] melody,
+        float kickGain,
+        float snareGain,
+        float highGain,
+        float melodyGain)
+    {
+        float[] signal = new float[n];
+        for (int t = 0; t < n; t++)
+        {
+            float k = kick[t] * kickGain;
+            float s = snare[t] * snareGain;
+            float h = high[t] * highGain;
+            float m = melody[t] * melodyGain;
+
+            signal[t] = difficulty switch
+            {
+                DifficultyPreset.Easy => 1.45f * k + 0.45f * s + 0.15f * m,
+                DifficultyPreset.Normal => 1.35f * k + 1.15f * s + 0.35f * h + 0.65f * m,
+                DifficultyPreset.Hard => 1.25f * k + 1.10f * s + 0.95f * h + 0.90f * m,
+                _ => 1.35f * k + 1.15f * s + 0.65f * m
+            };
+        }
+        return signal;
+    }
+
+    private static void CollectAdaptivePeaks(
+        float[] values,
+        double frameDurationMs,
+        double durationMs,
+        float kStd,
+        float minAbsFloor,
+        float weightMultiplier,
+        List<CandidatePeak> output)
+    {
+        int n = values.Length;
+        if (n < 3)
+            return;
+
+        int halfWin = System.Math.Max(4, (int)System.Math.Round(750.0 / frameDurationMs));
+        double[] prefixSum = new double[n + 1];
+        double[] prefixSq = new double[n + 1];
+
+        for (int i = 0; i < n; i++)
+        {
+            double v = values[i];
+            prefixSum[i + 1] = prefixSum[i] + v;
+            prefixSq[i + 1] = prefixSq[i] + v * v;
+        }
+
+        for (int t = 1; t < n - 1; t++)
+        {
+            float v = values[t];
+            if (v < minAbsFloor || v < values[t - 1] || v <= values[t + 1])
+                continue;
+
+            int lo = System.Math.Max(0, t - halfWin);
+            int hi = System.Math.Min(n - 1, t + halfWin);
+            int count = hi - lo + 1;
+            double mean = (prefixSum[hi + 1] - prefixSum[lo]) / count;
+            double meanSq = (prefixSq[hi + 1] - prefixSq[lo]) / count;
+            double variance = System.Math.Max(0.0, meanSq - mean * mean);
+            double std = System.Math.Sqrt(variance);
+            double threshold = mean + kStd * std;
+
+            if (v > threshold)
+            {
+                double denom = values[t - 1] - 2.0 * v + values[t + 1];
+                double delta = System.Math.Abs(denom) > 1e-7
+                    ? System.Math.Clamp(0.5 * (values[t - 1] - values[t + 1]) / denom, -0.5, 0.5)
+                    : 0.0;
+                double timeMs = System.Math.Clamp((t + delta) * frameDurationMs, 0.0, durationMs);
+                output.Add(new CandidatePeak(timeMs, t, v * weightMultiplier));
+            }
+        }
+    }
+
+    private static List<SnappedPeak> SnapAndFilterCandidates(
+        List<CandidatePeak> rawCandidates,
+        List<TimingPoint> timingPoints,
+        DifficultyPreset difficulty,
+        double durationMs,
+        double frameDurationMs,
+        float[] kick,
+        float[] snare,
+        float[] high,
+        float[] melody,
+        float maxKick,
+        float p95Sig,
+        float kickGain,
+        float snareGain,
+        float highGain,
+        float melodyGain)
+    {
+        var snapped = new List<SnappedPeak>(rawCandidates.Count);
+        int div = difficulty == DifficultyPreset.Hard ? 4 : 2;
+        double maxEventTimeMs = System.Math.Max(0.0, durationMs - 60.0);
+
+        foreach (CandidatePeak peak in rawCandidates)
+        {
+            TimingPoint tp = TimingPointUtility.GetAt(timingPoints, peak.TimeMs);
+            double beatLengthMs = tp.BeatLengthMs;
+            double stepMs = beatLengthMs / div;
+            double k = System.Math.Round((peak.TimeMs - tp.StartTimeMs) / stepMs);
+            double snappedTimeMs = tp.StartTimeMs + k * stepMs;
+            double snapErrorMs = System.Math.Abs(snappedTimeMs - peak.TimeMs);
+
+            double finalTimeMs;
+            float subWeight;
+            bool isQuarterStep = false;
+
+            int frame = System.Math.Clamp(peak.Frame, 0, kick.Length - 1);
+            float localKick = MaxNeighborhood(kick, frame, 1);
+
+            if (snapErrorMs <= GridSnapToleranceMs && snappedTimeMs >= 0.0 && snappedTimeMs <= maxEventTimeMs)
+            {
+                finalTimeMs = snappedTimeMs;
+                int mod = ((int)System.Math.Round(k) % div + div) % div;
+
+                if (div == 2)
+                {
+                    if (mod == 0)
+                    {
+                        subWeight = 1.25f;
+                    }
+                    else
+                    {
+                        if (difficulty == DifficultyPreset.Easy)
+                        {
+                            bool strongOffbeat = peak.Strength >= 0.62f * p95Sig
+                                || (maxKick > 0f && localKick >= 0.45f * maxKick);
+                            if (!strongOffbeat)
+                                continue;
+                        }
+                        subWeight = 1.10f;
+                    }
+                }
+                else
+                {
+                    if (mod == 0)
+                    {
+                        subWeight = 1.25f;
+                    }
+                    else if (mod == 2)
+                    {
+                        subWeight = 1.12f;
+                    }
+                    else
+                    {
+                        subWeight = 1.0f;
+                        isQuarterStep = true;
+                    }
+                }
+            }
+            else
+            {
+                // Outside +/- 28 ms: preserve only strong off-grid transients
+                float offGridMin = difficulty == DifficultyPreset.Easy ? 0.72f * p95Sig : 0.48f * p95Sig;
+                if (peak.Strength < offGridMin || peak.TimeMs > maxEventTimeMs)
+                    continue;
+
+                finalTimeMs = peak.TimeMs;
+                subWeight = 0.92f;
+            }
+
+            float kBand = MaxNeighborhood(kick, frame, 1) * kickGain;
+            float sBand = MaxNeighborhood(snare, frame, 1) * snareGain;
+            float hBand = MaxNeighborhood(high, frame, 1) * highGain;
+            float mBand = MaxNeighborhood(melody, frame, 1) * melodyGain;
+
+            DominantBand band = ClassifyBand(kBand, sBand, hBand, mBand);
+            int snappedFrame = System.Math.Clamp((int)System.Math.Round(finalTimeMs / frameDurationMs), 0, kick.Length - 1);
+
+            snapped.Add(new SnappedPeak(
+                finalTimeMs,
+                snappedFrame,
+                peak.Strength,
+                peak.Strength * subWeight,
+                band,
+                isQuarterStep));
+        }
+
+        return snapped;
+    }
+
+    private static List<SnappedPeak> CoalescePeaks(List<SnappedPeak> peaks)
+    {
+        if (peaks.Count <= 1)
+            return peaks;
+
+        peaks.Sort(static (a, b) => a.TimeMs.CompareTo(b.TimeMs));
+        var merged = new List<SnappedPeak>(peaks.Count);
+
+        SnappedPeak current = peaks[0];
+        for (int i = 1; i < peaks.Count; i++)
+        {
+            SnappedPeak next = peaks[i];
+            if (next.TimeMs - current.TimeMs <= CoalesceToleranceMs)
+            {
+                if (next.Priority > current.Priority)
+                {
+                    current = next with
+                    {
+                        Strength = System.Math.Max(current.Strength, next.Strength),
+                        Priority = System.Math.Max(current.Priority, next.Priority)
+                    };
+                }
+                else
+                {
+                    current = current with
+                    {
+                        Strength = System.Math.Max(current.Strength, next.Strength)
+                    };
+                }
+            }
+            else
+            {
+                merged.Add(current);
+                current = next;
+            }
+        }
+
+        merged.Add(current);
+        return merged;
+    }
+
+    private static List<SnappedPeak> EnforceMinimumIoi(
+        List<SnappedPeak> candidates,
+        List<SpinnerCandidate> spinners,
+        List<TimingPoint> timingPoints,
+        DifficultyPreset difficulty,
+        float[] macro2)
+    {
+        var orderedByPriority = new List<SnappedPeak>(candidates);
+        orderedByPriority.Sort(static (a, b) => b.Priority.CompareTo(a.Priority));
+
+        var accepted = new List<SnappedPeak>(orderedByPriority.Count);
+
+        foreach (SnappedPeak cand in orderedByPriority)
+        {
+            TimingPoint tp = TimingPointUtility.GetAt(timingPoints, cand.TimeMs);
+            double minIoi = GetMinimumIoiMs(difficulty, tp.BeatLengthMs);
+
+            if (difficulty == DifficultyPreset.Easy)
+            {
+                int frame = System.Math.Clamp(cand.Frame, 0, macro2.Length - 1);
+                if (macro2[frame] < 0.62f)
+                {
+                    minIoi = System.Math.Max(minIoi, tp.BeatLengthMs * 1.45);
+                }
+            }
+
+            bool blockedBySpinner = false;
+            foreach (SpinnerCandidate sp in spinners)
+            {
+                if (cand.TimeMs >= sp.StartTimeMs - minIoi && cand.TimeMs <= sp.EndTimeMs + minIoi)
+                {
+                    blockedBySpinner = true;
+                    break;
+                }
+            }
+            if (blockedBySpinner)
+                continue;
+
+            bool tooClose = false;
+            for (int i = 0; i < accepted.Count; i++)
+            {
+                double dt = System.Math.Abs(cand.TimeMs - accepted[i].TimeMs);
+                if (dt < minIoi)
+                {
+                    tooClose = true;
+                    break;
+                }
+            }
+
+            if (!tooClose)
+                accepted.Add(cand);
+        }
+
+        accepted.Sort(static (a, b) => a.TimeMs.CompareTo(b.TimeMs));
+        return accepted;
+    }
+
+    private static List<SnappedPeak> CapHardBurstsAndMarkStreams(
+        List<SnappedPeak> chronological,
+        List<TimingPoint> timingPoints)
+    {
+        if (chronological.Count == 0)
+            return chronological;
+
+        var capped = new List<SnappedPeak>(chronological.Count) { chronological[0] };
+        int burstRunCount = 1;
+        bool requirePostBurstIsolation = false;
+
+        for (int i = 1; i < chronological.Count; i++)
+        {
+            SnappedPeak curr = chronological[i];
+            SnappedPeak prev = capped[^1];
+            TimingPoint tp = TimingPointUtility.GetAt(timingPoints, curr.TimeMs);
+            double streamGapThreshold = System.Math.Max(tp.BeatLengthMs * 0.34, 165.0);
+            double dt = curr.TimeMs - prev.TimeMs;
+
+            if (dt <= streamGapThreshold)
+            {
+                if (burstRunCount >= MaxHardBurstLength || requirePostBurstIsolation)
+                {
+                    // Skip immediate 1/4-beat step after a 7-note burst (and keep the release anchor isolated)
+                    continue;
+                }
+
+                capped.Add(curr);
+                burstRunCount++;
+            }
+            else
+            {
+                bool justEndedMaxBurst = burstRunCount >= MaxHardBurstLength;
+                capped.Add(curr);
+                burstRunCount = 1;
+                requirePostBurstIsolation = justEndedMaxBurst;
+            }
+        }
+
+        // Mark runs of >= 3 consecutive 1/4-beat events (capped <= 7) as IsStreamStep = true
+        var result = new List<SnappedPeak>(capped);
+        int runStart = 0;
+        while (runStart < result.Count)
+        {
+            int runEnd = runStart;
+            while (runEnd + 1 < result.Count)
+            {
+                TimingPoint tp = TimingPointUtility.GetAt(timingPoints, result[runEnd + 1].TimeMs);
+                double streamGapThreshold = System.Math.Max(tp.BeatLengthMs * 0.34, 165.0);
+                if (result[runEnd + 1].TimeMs - result[runEnd].TimeMs <= streamGapThreshold)
+                    runEnd++;
+                else
+                    break;
+            }
+
+            int runLen = runEnd - runStart + 1;
+            if (runLen >= 3)
+            {
+                for (int j = runStart; j <= runEnd; j++)
+                    result[j] = result[j] with { IsStreamStep = true };
+            }
+
+            runStart = runEnd + 1;
+        }
+
+        return result;
+    }
+
+    private static List<SelectedNoteEvent> BuildFinalEvents(
+        List<SnappedPeak> notes,
+        List<SpinnerCandidate> spinners,
+        List<TimingPoint> timingPoints,
+        DifficultyPreset difficulty,
+        double durationMs,
+        double frameDurationMs,
+        float[] combinedPerc,
+        float[] sustain,
+        float[] macro2,
+        float[] centroid,
+        float maxPerc)
+    {
+        var merged = new List<(bool IsSpinner, SnappedPeak? Peak, SpinnerCandidate? Spinner, double TimeMs)>(notes.Count + spinners.Count);
+        foreach (SnappedPeak p in notes)
+            merged.Add((false, p, null, p.TimeMs));
+        foreach (SpinnerCandidate s in spinners)
+            merged.Add((true, null, s, s.StartTimeMs));
+
+        merged.Sort(static (a, b) => a.TimeMs.CompareTo(b.TimeMs));
+
+        float maxStrength = 0f;
+        foreach (SnappedPeak p in notes)
+        {
+            if (p.Strength > maxStrength)
+                maxStrength = p.Strength;
+        }
+        float invMaxStrength = maxStrength > 1e-6f ? 1f / maxStrength : 1f;
+
+        var events = new List<SelectedNoteEvent>(merged.Count);
+        int consecutiveSliders = 0;
+        int notesInPhrase = 0;
+        int prevTpIndex = -1;
+
+        for (int i = 0; i < merged.Count; i++)
+        {
+            var entry = merged[i];
+            if (entry.IsSpinner)
+            {
+                SpinnerCandidate sp = entry.Spinner!.Value;
+                int spFrame = System.Math.Clamp((int)System.Math.Round(sp.StartTimeMs / frameDurationMs), 0, macro2.Length - 1);
+                events.Add(new SelectedNoteEvent(
+                    sp.StartTimeMs,
+                    sp.EndTimeMs - sp.StartTimeMs,
+                    RawEventKind.Spinner,
+                    1,
+                    1.0f,
+                    macro2[spFrame],
+                    centroid[spFrame],
+                    HitSoundFlags.Normal | HitSoundFlags.Finish,
+                    IsStreamStep: false,
+                    IsPhraseStart: true));
+
+                consecutiveSliders = 0;
+                notesInPhrase = 0;
+                continue;
+            }
+
+            SnappedPeak p = entry.Peak!.Value;
+            int f = System.Math.Clamp(p.Frame, 0, macro2.Length - 1);
+            float energy01 = macro2[f];
+            float centHz = centroid[f];
+            float normStrength = System.Math.Clamp(p.Strength * invMaxStrength, 0.05f, 1f);
+
+            int tpIdx = TimingPointUtility.GetIndexAt(timingPoints, p.TimeMs);
+            TimingPoint tp = timingPoints[tpIdx];
+            double beatMs = tp.BeatLengthMs;
+
+            double prevEndMs = events.Count > 0 ? events[^1].TimeMs + events[^1].DurationMs : 0.0;
+            bool prevWasSpinner = events.Count > 0 && events[^1].Kind == RawEventKind.Spinner;
+            double gapFromPrev = events.Count > 0 ? p.TimeMs - prevEndMs : 0.0;
+
+            int lookbackFrames = System.Math.Max(1, (int)System.Math.Round(1500.0 / frameDurationMs));
+            int prevMacroFrame = System.Math.Max(0, f - lookbackFrames);
+            float macroJump = energy01 - macro2[prevMacroFrame];
+            bool isChorusJump = macroJump >= 0.14f && energy01 >= 0.50f;
+
+            bool isPhraseStart = i == 0
+                || prevWasSpinner
+                || gapFromPrev > PhraseGapThresholdMs
+                || (prevTpIndex >= 0 && tpIdx != prevTpIndex)
+                || isChorusJump
+                || (notesInPhrase >= 8 && !p.IsStreamStep);
+
+            if (isPhraseStart)
+                notesInPhrase = 1;
+            else
+                notesInPhrase++;
+
+            prevTpIndex = tpIdx;
+
+            HitSoundFlags hitSound = MapHitSound(difficulty, p.Band, energy01, isPhraseStart, isChorusJump);
+
+            // Classify Slider vs Circle
+            RawEventKind kind = RawEventKind.Circle;
+            double sliderDurMs = 0.0;
+            int repeats = 1;
+
+            bool nextIsStreamStep = i + 1 < merged.Count && !merged[i + 1].IsSpinner && merged[i + 1].Peak!.Value.IsStreamStep;
+            double nextTimeMs = i + 1 < merged.Count
+                ? merged[i + 1].TimeMs
+                : System.Math.Max(p.TimeMs, durationMs - 60.0);
+            double gapToNext = nextTimeMs - p.TimeMs;
+
+            if (!p.IsStreamStep && !(nextIsStreamStep && gapToNext < beatMs * 0.6))
+            {
+                if (TryBuildSliderTiming(
+                    difficulty,
+                    p.TimeMs,
+                    gapToNext,
+                    beatMs,
+                    frameDurationMs,
+                    sustain,
+                    combinedPerc,
+                    maxPerc,
+                    consecutiveSliders,
+                    i,
+                    out double durMs,
+                    out int rep))
+                {
+                    kind = RawEventKind.Slider;
+                    sliderDurMs = durMs;
+                    repeats = rep;
+                    consecutiveSliders++;
+                }
+                else
+                {
+                    consecutiveSliders = 0;
+                }
+            }
+            else
+            {
+                consecutiveSliders = 0;
+            }
+
+            events.Add(new SelectedNoteEvent(
+                p.TimeMs,
+                sliderDurMs,
+                kind,
+                repeats,
+                normStrength,
+                energy01,
+                centHz,
+                hitSound,
+                p.IsStreamStep,
+                isPhraseStart));
+        }
+
+        return events;
+    }
+
+    private static bool TryBuildSliderTiming(
+        DifficultyPreset difficulty,
+        double startMs,
+        double gapToNextMs,
+        double beatMs,
+        double frameDurationMs,
+        float[] sustain,
+        float[] combinedPerc,
+        float maxPerc,
+        int consecutiveSliders,
+        int index,
+        out double durationMs,
+        out int repeats)
+    {
+        durationMs = 0.0;
+        repeats = 1;
+
+        double minPostGapMs = difficulty switch
+        {
+            DifficultyPreset.Easy => System.Math.Max(beatMs * 0.45, 180.0),
+            DifficultyPreset.Normal => System.Math.Max(beatMs * 0.40, 125.0),
+            DifficultyPreset.Hard => System.Math.Max(beatMs * 0.25, 90.0),
+            _ => 125.0
+        };
+
+        double minTotalSpanMs = difficulty == DifficultyPreset.Easy ? beatMs : beatMs * 0.5;
+        if (gapToNextMs < minTotalSpanMs + minPostGapMs)
+            return false;
+
+        if (consecutiveSliders >= (difficulty == DifficultyPreset.Easy ? 2 : 3))
+            return false;
+
+        double evalEndMs = startMs + System.Math.Min(minTotalSpanMs, gapToNextMs - minPostGapMs);
+        float avgSustain = AverageRange(sustain, startMs + 30.0, evalEndMs, frameDurationMs);
+        float bodyPerc = AverageRange(combinedPerc, startMs + 55.0, evalEndMs - 35.0, frameDurationMs);
+
+        float sustainThreshold = difficulty switch
+        {
+            DifficultyPreset.Easy => 0.30f,
+            DifficultyPreset.Normal => 0.25f,
+            DifficultyPreset.Hard => 0.20f,
+            _ => 0.22f
+        };
+
+        if (avgSustain < sustainThreshold)
+            return false;
+
+        float bodyPercCap = System.Math.Max(0.12f, 0.35f * maxPerc);
+        if (bodyPerc > bodyPercCap && avgSustain < 0.45f)
+            return false;
+
+        double maxAvailableDur = gapToNextMs - minPostGapMs;
+
+        switch (difficulty)
+        {
+            case DifficultyPreset.Easy:
+                repeats = 1;
+                durationMs = maxAvailableDur >= beatMs * 1.5 && avgSustain >= 0.42f
+                    ? beatMs * 1.5
+                    : beatMs;
+                return durationMs <= maxAvailableDur + 1e-6;
+
+            case DifficultyPreset.Normal:
+                if (maxAvailableDur >= beatMs * 1.0)
+                {
+                    if ((index % 5) == 0 && avgSustain >= 0.38f)
+                    {
+                        repeats = 2;
+                        durationMs = beatMs; // 2 spans of 0.5 beat
+                    }
+                    else
+                    {
+                        repeats = 1;
+                        durationMs = beatMs;
+                    }
+                }
+                else
+                {
+                    repeats = 1;
+                    durationMs = beatMs * 0.5;
+                }
+                return durationMs <= maxAvailableDur + 1e-6;
+
+            case DifficultyPreset.Hard:
+                if (maxAvailableDur >= beatMs * 1.5 && avgSustain >= 0.36f && (index % 2) == 0)
+                {
+                    repeats = 3;
+                    durationMs = beatMs * 1.5; // 3 spans of 0.5 beat
+                }
+                else if (maxAvailableDur >= beatMs * 1.0 && avgSustain >= 0.28f)
+                {
+                    repeats = (index % 2) == 0 ? 2 : 1; // 2 spans of 0.5 beat reverse or 1 beat sweep
+                    durationMs = beatMs;
+                }
+                else if (maxAvailableDur >= beatMs * 0.5)
+                {
+                    if ((index % 3) == 0 && beatMs * 0.25 >= 95.0)
+                    {
+                        repeats = 2; // 2 spans of 0.25 beat bouncing at 1/2 beat
+                        durationMs = beatMs * 0.5;
+                    }
+                    else
+                    {
+                        repeats = 1;
+                        durationMs = beatMs * 0.5;
+                    }
+                }
+                else
+                {
+                    return false;
+                }
+                return durationMs <= maxAvailableDur + 1e-6;
+
+            default:
+                return false;
+        }
+    }
+
+    private static HitSoundFlags MapHitSound(
+        DifficultyPreset difficulty,
+        DominantBand band,
+        float energy01,
+        bool isPhraseStart,
+        bool isChorusJump)
+    {
+        if (difficulty == DifficultyPreset.Easy)
+        {
+            return (isPhraseStart && energy01 >= 0.62f) || isChorusJump
+                ? HitSoundFlags.Normal | HitSoundFlags.Finish
+                : HitSoundFlags.Normal;
+        }
+
+        if (isChorusJump || (isPhraseStart && energy01 >= 0.72f))
+            return HitSoundFlags.Normal | HitSoundFlags.Finish;
+
+        return band switch
+        {
+            DominantBand.Snare => HitSoundFlags.Normal | HitSoundFlags.Clap,
+            DominantBand.MelodyOrHigh => HitSoundFlags.Normal | HitSoundFlags.Whistle,
+            _ => HitSoundFlags.Normal
+        };
+    }
+
+    private static double GetMinimumIoiMs(DifficultyPreset difficulty, double beatLengthMs) => difficulty switch
+    {
+        DifficultyPreset.Easy => System.Math.Max(beatLengthMs - 2.0, 340.0),
+        DifficultyPreset.Normal => System.Math.Max(beatLengthMs * 0.5 - 2.0, 185.0),
+        DifficultyPreset.Hard => System.Math.Max(beatLengthMs * 0.25 - 2.0, 95.0),
+        _ => System.Math.Max(beatLengthMs * 0.5 - 2.0, 185.0)
+    };
+
+    private static DominantBand ClassifyBand(float kick, float snare, float high, float melody)
+    {
+        float melodyOrHigh = System.Math.Max(high, melody);
+        if (snare > kick * 1.05f && snare >= melodyOrHigh)
+            return DominantBand.Snare;
+        if (melodyOrHigh > kick * 1.05f && melodyOrHigh > snare)
+            return DominantBand.MelodyOrHigh;
+        return DominantBand.Kick;
+    }
+
+    private static float ComputeBandGain(float[] band, float bandMax, float referenceMax)
+    {
+        float activityFloor = System.Math.Max(0.025f, 0.06f * referenceMax);
+        if (bandMax < activityFloor)
+            return 0f;
+
+        float p95 = PercentilePositive(band, 0.95f);
+        float denom = System.Math.Max(p95, 0.08f);
+        return System.Math.Clamp(1.0f / denom, 0.25f, 3.0f);
+    }
+
+    private static float PercentilePositive(float[] values, float quantile)
+    {
+        var positives = new List<float>();
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (values[i] > 1e-4f)
+                positives.Add(values[i]);
+        }
+
+        if (positives.Count == 0)
+            return 0f;
+
+        positives.Sort();
+        int idx = System.Math.Clamp((int)System.Math.Floor(quantile * (positives.Count - 1)), 0, positives.Count - 1);
+        return positives[idx];
+    }
+
+    private static float AverageRange(float[] values, double startMs, double endMs, double frameDurationMs)
+    {
+        if (values.Length == 0 || endMs <= startMs)
+            return 0f;
+
+        int f0 = System.Math.Clamp((int)System.Math.Round(startMs / frameDurationMs), 0, values.Length - 1);
+        int f1 = System.Math.Clamp((int)System.Math.Round(endMs / frameDurationMs), f0, values.Length - 1);
+        double sum = 0.0;
+        for (int f = f0; f <= f1; f++)
+            sum += values[f];
+        return (float)(sum / (f1 - f0 + 1));
+    }
+
+    private static float MaxNeighborhood(float[] values, int center, int radius)
+    {
+        int lo = System.Math.Max(0, center - radius);
+        int hi = System.Math.Min(values.Length - 1, center + radius);
+        float max = 0f;
+        for (int i = lo; i <= hi; i++)
+        {
+            if (values[i] > max)
+                max = values[i];
+        }
+        return max;
+    }
+
+    private static float[] SanitizeArray(float[]? source, int length, float fallback)
+    {
+        float[] copy = new float[length];
+        if (source is null)
+        {
+            if (fallback != 0f)
+                Array.Fill(copy, fallback);
+            return copy;
+        }
+
+        int copyLen = System.Math.Min(source.Length, length);
+        for (int i = 0; i < copyLen; i++)
+        {
+            float v = source[i];
+            copy[i] = float.IsFinite(v) ? v : fallback;
+        }
+
+        if (copyLen < length && fallback != 0f)
+        {
+            for (int i = copyLen; i < length; i++)
+                copy[i] = fallback;
+        }
+
+        return copy;
+    }
+
+    private static float MaxValue(float[] values)
+    {
+        float max = 0f;
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (values[i] > max)
+                max = values[i];
+        }
+        return max;
+    }
+
+    private enum DominantBand
+    {
+        Kick,
+        Snare,
+        MelodyOrHigh
+    }
+
+    private readonly record struct CandidatePeak(double TimeMs, int Frame, float Strength);
+    private readonly record struct SnappedPeak(double TimeMs, int Frame, float Strength, float Priority, DominantBand Band, bool IsStreamStep = false);
+    private readonly record struct SpinnerCandidate(double StartTimeMs, double EndTimeMs, float Energy01);
+}
