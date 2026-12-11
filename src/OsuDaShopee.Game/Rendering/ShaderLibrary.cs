@@ -49,7 +49,8 @@ public sealed class ShaderLibrary : IDisposable
 
             if (uGlossy > 0.5)
             {
-                float topArch = smoothstep(0.15, -0.58, p.y) * smoothstep(borderInner, borderInner * 0.25, length(vec2(p.x * 0.85, p.y + 0.16)));
+                float topArch = (1.0 - smoothstep(-0.58, 0.15, p.y))
+                    * (1.0 - smoothstep(borderInner * 0.25, borderInner, length(vec2(p.x * 0.85, p.y + 0.16))));
                 fillRgb = mix(fillRgb, vec3(1.0), topArch * 0.52);
             }
 
@@ -156,7 +157,7 @@ public sealed class ShaderLibrary : IDisposable
 
             if (uGlossy > 0.5)
             {
-                float sheen = smoothstep(0.65, 0.0, dist) * 0.34;
+                float sheen = (1.0 - smoothstep(0.0, 0.65, dist)) * 0.34;
                 bodyRgb = mix(bodyRgb, vec3(1.0), sheen);
             }
 
@@ -252,12 +253,12 @@ public sealed class ShaderLibrary : IDisposable
                 vec3 deepCol = uBaseColor.rgb;
                 vec3 midCol = mix(uBaseColor.rgb, uColorA.rgb, 0.36);
                 vec3 topCol = mix(uColorA.rgb, uColorB.rgb, 0.42) * 0.65;
-                col = mix(deepCol, midCol, smoothstep(1.0, 0.25, uv.y));
-                col = mix(col, topCol, smoothstep(0.45, 0.0, uv.y) * 0.72);
+                col = mix(deepCol, midCol, 1.0 - smoothstep(0.25, 1.0, uv.y));
+                col = mix(col, topCol, (1.0 - smoothstep(0.0, 0.45, uv.y)) * 0.72);
 
                 // Soft caustic rays from upper-left
                 float rayCoord = p.x * 4.5 + p.y * 2.1 - t * 0.22;
-                float caustic = pow(sin(rayCoord) * 0.5 + 0.5, 3.0) * smoothstep(0.95, 0.0, uv.y);
+                float caustic = pow(sin(rayCoord) * 0.5 + 0.5, 3.0) * (1.0 - smoothstep(0.0, 0.95, uv.y));
                 col += mix(uColorA.rgb, vec3(1.0), 0.35) * caustic * (0.14 + 0.10 * e);
 
                 // Drifting glass bokeh bubbles

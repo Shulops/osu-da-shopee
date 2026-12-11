@@ -106,10 +106,6 @@ public sealed class InputManager
         if (IsInGameplayMode && settings.RawInputEnabled != _activeRawInput)
             SyncRawInputMode(settings);
 
-        float maxW = float.IsFinite(screenW) && screenW > 1f ? screenW : 1f;
-        float maxH = float.IsFinite(screenH) && screenH > 1f ? screenH : 1f;
-
-        Vector2 nextPos;
         if (settings.RawInputEnabled)
         {
             Vector2 delta = Raylib.GetMouseDelta();
@@ -123,16 +119,22 @@ public sealed class InputManager
                     delta = Vector2.Zero;
             }
 
-            nextPos = VirtualCursorScreenPos + delta * settings.MouseSensitivity;
+            VirtualCursorScreenPos = StepVirtualCursor(
+                VirtualCursorScreenPos,
+                delta,
+                settings.MouseSensitivity,
+                screenW,
+                screenH);
         }
         else
         {
-            nextPos = Raylib.GetMousePosition();
+            float maxW = float.IsFinite(screenW) && screenW > 1f ? screenW : 1f;
+            float maxH = float.IsFinite(screenH) && screenH > 1f ? screenH : 1f;
+            Vector2 nextPos = Raylib.GetMousePosition();
+            VirtualCursorScreenPos = new Vector2(
+                Math.Clamp(float.IsFinite(nextPos.X) ? nextPos.X : VirtualCursorScreenPos.X, 0f, maxW),
+                Math.Clamp(float.IsFinite(nextPos.Y) ? nextPos.Y : VirtualCursorScreenPos.Y, 0f, maxH));
         }
-
-        VirtualCursorScreenPos = new Vector2(
-            Math.Clamp(float.IsFinite(nextPos.X) ? nextPos.X : VirtualCursorScreenPos.X, 0f, maxW),
-            Math.Clamp(float.IsFinite(nextPos.Y) ? nextPos.Y : VirtualCursorScreenPos.Y, 0f, maxH));
 
         bool key1Down = IsKeyDownSafe(settings.Key1);
         bool key2Down = IsKeyDownSafe(settings.Key2);
@@ -238,6 +240,35 @@ public sealed class InputManager
 
     private static bool IsKeyDownSafe(int raylibKeyCode) =>
         raylibKeyCode > 0 && Raylib.IsKeyDown((KeyboardKey)raylibKeyCode);
+
+    internal static float SanitizeSensitivity(float sensitivity) =>
+        float.IsFinite(sensitivity) ? Math.Clamp(sensitivity, 0.4f, 3.0f) : 1.0f;
+
+    internal static Vector2 StepVirtualCursor(
+        Vector2 currentScreenPos,
+        Vector2 rawDelta,
+        float sensitivity,
+        float screenW,
+        float screenH)
+    {
+        float maxW = float.IsFinite(screenW) && screenW > 1f ? screenW : 1f;
+        float maxH = float.IsFinite(screenH) && screenH > 1f ? screenH : 1f;
+
+        Vector2 safePos = new(
+            float.IsFinite(currentScreenPos.X) ? Math.Clamp(currentScreenPos.X, 0f, maxW) : 0f,
+            float.IsFinite(currentScreenPos.Y) ? Math.Clamp(currentScreenPos.Y, 0f, maxH) : 0f);
+
+        Vector2 safeDelta = float.IsFinite(rawDelta.X) && float.IsFinite(rawDelta.Y)
+            ? rawDelta
+            : Vector2.Zero;
+
+        float safeSensitivity = SanitizeSensitivity(sensitivity);
+        Vector2 next = safePos + safeDelta * safeSensitivity;
+
+        return new Vector2(
+            Math.Clamp(float.IsFinite(next.X) ? next.X : safePos.X, 0f, maxW),
+            Math.Clamp(float.IsFinite(next.Y) ? next.Y : safePos.Y, 0f, maxH));
+    }
 
     private static Vector2 SanitizeScreenPos(Vector2 p) =>
         new(float.IsFinite(p.X) ? p.X : 0f, float.IsFinite(p.Y) ? p.Y : 0f);

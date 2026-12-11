@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Numerics;
+using System.Text.RegularExpressions;
 using OsuDaShopee.Core.Settings;
 using OsuDaShopee.Game.Platform;
 using OsuDaShopee.Game.Rendering;
@@ -58,5 +60,130 @@ public class PlatformAndThemeTests
         Assert.Equal((byte)150, mid.G);
         Assert.Equal((byte)100, mid.B);
         Assert.Equal((byte)100, mid.A);
+    }
+
+    [Fact]
+    public void ShaderLibrary_AllSmoothstepCalls_UseStrictlyAscendingEdges()
+    {
+        string[] sources =
+        [
+            ShaderLibrary.SdfCircleFragmentSource,
+            ShaderLibrary.SdfRingFragmentSource,
+            ShaderLibrary.SliderDepthVertexSource,
+            ShaderLibrary.SliderDepthFragmentSource,
+            ShaderLibrary.BlurFragmentSource,
+            ShaderLibrary.BackgroundFragmentSource
+        ];
+
+        var numericPairRegex = new Regex(
+            @"smoothstep\(\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*,",
+            RegexOptions.CultureInvariant);
+
+        foreach (string src in sources)
+        {
+            foreach (Match m in numericPairRegex.Matches(src))
+            {
+                double edge0 = double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+                double edge1 = double.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
+                Assert.True(edge0 < edge1, $"Found GLSL smoothstep with edge0 >= edge1: {m.Value}");
+            }
+
+            Assert.DoesNotContain("smoothstep(borderInner, borderInner * 0.25", src, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void InputManager_StepVirtualCursor_ClampsAndSanitizesSensitivityAndDelta()
+    {
+        Assert.Equal(1.0f, InputManager.SanitizeSensitivity(float.NaN));
+        Assert.Equal(1.0f, InputManager.SanitizeSensitivity(float.PositiveInfinity));
+        Assert.Equal(0.4f, InputManager.SanitizeSensitivity(-5f));
+        Assert.Equal(3.0f, InputManager.SanitizeSensitivity(99f));
+        Assert.Equal(1.75f, InputManager.SanitizeSensitivity(1.75f));
+
+        // Non-finite sensitivity falls back to 1.0f
+        Vector2 p1 = InputManager.StepVirtualCursor(new Vector2(100f, 100f), new Vector2(10f, -20f), float.NaN, 1920f, 1080f);
+        Assert.Equal(new Vector2(110f, 80f), p1);
+
+        // Out-of-range sensitivity clamps to [0.4, 3.0]
+        Vector2 p2 = InputManager.StepVirtualCursor(new Vector2(100f, 100f), new Vector2(10f, 5f), 50f, 1920f, 1080f);
+        Assert.Equal(new Vector2(130f, 115f), p2);
+
+        Vector2 p3 = InputManager.StepVirtualCursor(new Vector2(100f, 100f), new Vector2(10f, 5f), 0.01f, 1920f, 1080f);
+        Assert.Equal(new Vector2(104f, 102f), p3);
+
+        // Non-finite delta leaves cursor intact and finite
+        Vector2 p4 = InputManager.StepVirtualCursor(new Vector2(100f, 100f), new Vector2(float.NaN, 5f), 1.5f, 1920f, 1080f);
+        Assert.Equal(new Vector2(100f, 100f), p4);
+
+        // Clamps within screen viewport
+        Vector2 p5 = InputManager.StepVirtualCursor(new Vector2(1910f, 5f), new Vector2(50f, -20f), 1.0f, 1920f, 1080f);
+        Assert.Equal(new Vector2(1920f, 0f), p5);
+    }
+
+    [Fact]
+    public void NativeFileDialog_ResolveOwnerHwnd_RespectsExplicitOwnerAndSafeWhenNoWindow()
+    {
+        var explicitOwner = new IntPtr(0x123456);
+        Assert.Equal(explicitOwner, NativeFileDialog.ResolveOwnerHwnd(explicitOwner));
+        Assert.Equal(IntPtr.Zero, NativeFileDialog.ResolveOwnerHwnd(null));
+    }
+
+    [Fact]
+    public void SliderRenderer_ComputeViewportClampedBounds_PreservesVisibleSpanOfFarOffscreenSlider()
+    {
+        // Slider spans far left (-5000) into visible viewport (right edge at 400) on 1920x1080
+        bool visible = SliderRenderer.ComputeViewportClampedBounds(
+            minX: -5000f,
+            minY: 120f,
+            maxX: 400f,
+            maxY: 340f,
+            pad: 40f,
+            screenW: 1920,
+            screenH: 1080,
+            out int originX,
+            out int originY,
+            out int boxW,
+            out int boxH);
+
+        Assert.True(visible);
+        Assert.Equal(0, originX);
+        Assert.Equal(80, originY);
+        Assert.Equal(440, boxW);
+        Assert.Equal(300, boxH);
+
+        // Completely offscreen left slider should be skipped cleanly
+        bool offscreen = SliderRenderer.ComputeViewportClampedBounds(
+            minX: -1200f,
+            minY: 100f,
+            maxX: -100f,
+            maxY: 300f,
+            pad: 40f,
+            screenW: 1920,
+            screenH: 1080,
+            out _,
+            out _,
+            out _,
+            out _);
+
+        Assert.False(offscreen);
+
+        // Barely touching right edge (1px inside) still yields valid >=4px FBO inside viewport
+        bool edge = SliderRenderer.ComputeViewportClampedBounds(
+            minX: 1959f,
+            minY: 100f,
+            maxX: 2200f,
+            maxY: 200f,
+            pad: 40f,
+            screenW: 1920,
+            screenH: 1080,
+            out int edgeX,
+            out _,
+            out int edgeW,
+            out _);
+
+        Assert.True(edge);
+        Assert.True(edgeW >= 4);
+        Assert.True(edgeX >= 0 && edgeX + edgeW <= 1920);
     }
 }

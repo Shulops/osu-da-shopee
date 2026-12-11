@@ -9,6 +9,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="OsuDaShopee.Game.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="Raylib-cs" Version="8.1.0" />
     <PackageReference Include="StbTrueTypeSharp" Version="1.26.13" />
   </ItemGroup>

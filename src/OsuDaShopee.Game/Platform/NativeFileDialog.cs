@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Raylib_cs;
 
 namespace OsuDaShopee.Game.Platform;
 
@@ -15,7 +16,7 @@ public static class NativeFileDialog
     private const int OfnExplorer = 0x00080000;
     private const int MaxFileChars = 4096;
 
-    public static string? OpenMp3FileDialog(string title = "Select MP3 Track")
+    public static string? OpenMp3FileDialog(IntPtr? ownerHwnd = null, string title = "Select MP3 Track")
     {
         const string filter = "MP3 Audio (*.mp3)\0*.mp3\0All Files (*.*)\0*.*\0\0";
 
@@ -31,7 +32,7 @@ public static class NativeFileDialog
             var ofn = new OpenFileName
             {
                 lStructSize = Marshal.SizeOf<OpenFileName>(),
-                hwndOwner = IntPtr.Zero,
+                hwndOwner = ResolveOwnerHwnd(ownerHwnd),
                 hInstance = IntPtr.Zero,
                 lpstrFilter = filterPtr,
                 lpstrCustomFilter = IntPtr.Zero,
@@ -60,6 +61,14 @@ public static class NativeFileDialog
             if (filterPtr != IntPtr.Zero)
                 Marshal.FreeHGlobal(filterPtr);
         }
+    }
+
+    internal static unsafe IntPtr ResolveOwnerHwnd(IntPtr? ownerHwnd)
+    {
+        if (ownerHwnd.HasValue)
+            return ownerHwnd.Value;
+
+        return Raylib.IsWindowReady() ? (IntPtr)Raylib.GetWindowHandle() : IntPtr.Zero;
     }
 
     private static IntPtr AllocateWideBuffer(string text)

@@ -235,10 +235,21 @@ public sealed class SliderRenderer : IDisposable
         }
 
         float pad = screenRadius + 4f;
-        int originX = (int)MathF.Floor(minX - pad);
-        int originY = (int)MathF.Floor(minY - pad);
-        int boxW = Math.Clamp((int)MathF.Ceiling(maxX + pad) - originX, 4, Math.Max(4, screenW * 2));
-        int boxH = Math.Clamp((int)MathF.Ceiling(maxY + pad) - originY, 4, Math.Max(4, screenH * 2));
+        if (!ComputeViewportClampedBounds(
+                minX,
+                minY,
+                maxX,
+                maxY,
+                pad,
+                screenW,
+                screenH,
+                out int originX,
+                out int originY,
+                out int boxW,
+                out int boxH))
+        {
+            return null;
+        }
 
         RenderTexture2D rt = Raylib.LoadRenderTexture(boxW, boxH);
         if (!Raylib.IsRenderTextureValid(rt))
@@ -317,6 +328,55 @@ public sealed class SliderRenderer : IDisposable
         Raylib.EndTextureMode();
 
         return new CachedSliderEntry(key, sliderObj, rt, originX, originY, boxW, boxH);
+    }
+
+    internal static bool ComputeViewportClampedBounds(
+        float minX,
+        float minY,
+        float maxX,
+        float maxY,
+        float pad,
+        int screenW,
+        int screenH,
+        out int originX,
+        out int originY,
+        out int boxW,
+        out int boxH)
+    {
+        originX = 0;
+        originY = 0;
+        boxW = 0;
+        boxH = 0;
+
+        if (screenW <= 0 || screenH <= 0 ||
+            !float.IsFinite(minX) || !float.IsFinite(minY) ||
+            !float.IsFinite(maxX) || !float.IsFinite(maxY) || !float.IsFinite(pad))
+        {
+            return false;
+        }
+
+        float rawMinX = minX - pad;
+        float rawMinY = minY - pad;
+        float rawMaxX = maxX + pad;
+        float rawMaxY = maxY + pad;
+
+        if (rawMaxX <= 0f || rawMaxY <= 0f || rawMinX >= screenW || rawMinY >= screenH)
+            return false;
+
+        originX = Math.Clamp((int)MathF.Floor(rawMinX), 0, screenW);
+        originY = Math.Clamp((int)MathF.Floor(rawMinY), 0, screenH);
+        int rightX = Math.Clamp((int)MathF.Ceiling(rawMaxX), 0, screenW);
+        int bottomY = Math.Clamp((int)MathF.Ceiling(rawMaxY), 0, screenH);
+
+        boxW = Math.Max(4, rightX - originX);
+        boxH = Math.Max(4, bottomY - originY);
+
+        if (originX + boxW > screenW)
+            originX = Math.Max(0, screenW - boxW);
+        if (originY + boxH > screenH)
+            originY = Math.Max(0, screenH - boxH);
+
+        return true;
     }
 
     private void EvictNode(LinkedListNode<CachedSliderEntry> node)
