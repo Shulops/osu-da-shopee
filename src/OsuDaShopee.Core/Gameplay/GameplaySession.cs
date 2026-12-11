@@ -479,6 +479,14 @@ public sealed class GameplaySession
 
         if (currentTimeMs >= sliderEndMs)
         {
+            if (!state.IsHeadHit && !state.IsHeadMissed)
+            {
+                state.IsHeadMissed = true;
+                ApplySliderBreakEvent(sliderEndMs, GetHeadPosition(slider, state), outEvents);
+                if (IsFailed)
+                    return;
+            }
+
             Vector2 tailPos = curve.PositionAtSpanProgress(1.0, repeats);
             if (state.TailTracked || state.SliderTracking)
             {
@@ -514,8 +522,6 @@ public sealed class GameplaySession
             bool verdictBrokeCombo = false;
             if (verdict == HitJudgment.Miss)
             {
-                if (!state.IsHeadHit)
-                    state.IsHeadMissed = true;
                 verdictBrokeCombo = BreakCombo();
                 _hp.ApplyJudgment(HitJudgment.Miss);
             }

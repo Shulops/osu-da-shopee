@@ -511,6 +511,57 @@ public class GameplayRulesetTests
         Assert.True(hp.IsFailed);
     }
 
+    [Fact]
+    public void Slider_ShortSliderUnclickedHeadWithHoldActive_BreaksComboAndMarksHeadMissed()
+    {
+        var map = new Beatmap
+        {
+            Id = "short-slider-head-miss",
+            Cs = 4f,
+            Od = 8f, // w50 = 120ms > 80ms slider duration
+            Ar = 9f,
+            Hp = 5f,
+            Objects =
+            [
+                new HitCircle { StartTimeMs = 500, Position = new Vector2(100f, 100f) },
+                new Slider
+                {
+                    StartTimeMs = 1000,
+                    EndTimeMs = 1080,
+                    Position = new Vector2(100f, 100f),
+                    CurveType = SliderCurveType.Linear,
+                    ControlPoints = [new Vector2(100f, 100f), new Vector2(150f, 100f)],
+                    Repeats = 1,
+                    PixelLength = 50.0,
+                    TickTimesMs = [],
+                    EdgeHitSounds = [HitSoundFlags.Normal, HitSoundFlags.Whistle],
+                    HitSound = HitSoundFlags.Normal
+                }
+            ]
+        };
+
+        var session = new GameplaySession(map);
+        var events = new List<HitEvent>();
+
+        // Hit preceding circle to establish Combo == 1 and keep hold active into short slider
+        session.Update(500.0, new GameplayInputState(new Vector2(100f, 100f), 1, true), events);
+        Assert.Equal(1, session.Combo);
+
+        // Hold over slider body without clicking slider head
+        session.Update(1040.0, new GameplayInputState(new Vector2(125f, 100f), 0, true), events);
+        session.Update(1080.0, new GameplayInputState(new Vector2(150f, 100f), 0, true), events);
+
+        ObjectRuntimeState sliderState = session.ObjectStates[1];
+        Assert.True(sliderState.IsCompleted);
+        Assert.False(sliderState.IsHeadHit);
+        Assert.True(sliderState.IsHeadMissed);
+        Assert.Equal(HitJudgment.Hit100, sliderState.FinalJudgment);
+        Assert.Contains(events, e => e.IsComboBreak);
+        Assert.Equal(1, session.MaxCombo);
+        Assert.Equal(1, session.Combo);
+        Assert.True(session.CurrentHp < 98.0, $"Expected slider break HP penalty to apply, got {session.CurrentHp:F2}");
+    }
+
     private static Beatmap CreateLinearSliderBeatmap(float od, float cs, float hp) => new()
     {
         Id = "slider-test",
