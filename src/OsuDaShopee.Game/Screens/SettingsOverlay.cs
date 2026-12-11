@@ -34,6 +34,7 @@ public sealed class SettingsOverlay : IGameScreen
     private readonly Action<FpsCapMode> _applyFpsCap;
     private readonly Action<DisplayMode>? _applyDisplayMode;
     private readonly OsuSkinManager? _skins;
+    private readonly Action<Action<string>>? _openSkinBrowser;
     private readonly Action _onClose;
 
     private SettingsTab _activeTab = SettingsTab.Visual;
@@ -62,7 +63,8 @@ public sealed class SettingsOverlay : IGameScreen
         Action<FpsCapMode> applyFpsCap,
         Action onClose,
         Action<DisplayMode>? applyDisplayMode = null,
-        OsuSkinManager? skins = null)
+        OsuSkinManager? skins = null,
+        Action<Action<string>>? openSkinBrowser = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(store);
@@ -82,6 +84,7 @@ public sealed class SettingsOverlay : IGameScreen
         _applyFpsCap = applyFpsCap;
         _applyDisplayMode = applyDisplayMode;
         _skins = skins;
+        _openSkinBrowser = openSkinBrowser;
         _onClose = onClose;
     }
 
@@ -182,7 +185,7 @@ public sealed class SettingsOverlay : IGameScreen
             return;
         }
 
-        UiPrimitives.DrawGlassPanel(drawModal, theme, radius: 18f, highlighted: true, alpha: eased);
+        UiPrimitives.DrawGlassPanel(drawModal, theme, radius: 18f, highlighted: true, alpha: eased, opaqueBackdrop: true);
 
         // Header
         float pad = 24f;
@@ -1009,8 +1012,20 @@ public sealed class SettingsOverlay : IGameScreen
         if (_skins is null)
             return;
 
+        if (_openSkinBrowser is not null)
+        {
+            _openSkinBrowser(ImportSkinFromPath);
+            return;
+        }
+
         string? path = NativeFileDialog.OpenSkinFileDialog();
-        if (string.IsNullOrWhiteSpace(path))
+        if (!string.IsNullOrWhiteSpace(path))
+            ImportSkinFromPath(path);
+    }
+
+    private void ImportSkinFromPath(string path)
+    {
+        if (_skins is null || string.IsNullOrWhiteSpace(path))
             return;
 
         try

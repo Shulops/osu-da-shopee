@@ -18,7 +18,8 @@ public static class UiPrimitives
         float radius = 14f,
         bool highlighted = false,
         Color? accentOverride = null,
-        float alpha = 1f)
+        float alpha = 1f,
+        bool opaqueBackdrop = false)
     {
         ArgumentNullException.ThrowIfNull(theme);
 
@@ -30,10 +31,10 @@ public static class UiPrimitives
         Color accent = accentOverride ?? theme.PrimaryAccent;
 
         // Soft ambient drop shadow
-        float shadowOffsetY = theme.IsLightMode ? 4f : 7f;
+        float shadowOffsetY = theme.IsLightMode ? 5f : 8f;
         Color shadowCol = theme.IsLightMode
-            ? new Color((byte)15, (byte)23, (byte)42, (byte)(24 * safeAlpha))
-            : new Color((byte)0, (byte)0, (byte)0, (byte)((highlighted ? 135 : 98) * safeAlpha));
+            ? new Color((byte)15, (byte)23, (byte)42, (byte)(28 * safeAlpha))
+            : new Color((byte)2, (byte)4, (byte)10, (byte)((highlighted ? 150 : 112) * safeAlpha));
         Raylib.DrawRectangleRounded(
             new Rectangle(rect.X, rect.Y + shadowOffsetY, rect.Width, rect.Height),
             roundness,
@@ -42,12 +43,17 @@ public static class UiPrimitives
 
         // Panel glass body
         Color fill = theme.PanelFill;
+        if (opaqueBackdrop)
+        {
+            byte modalAlpha = theme.IsLightMode ? (byte)248 : (byte)242;
+            fill = new Color(fill.R, fill.G, fill.B, modalAlpha);
+        }
         if (highlighted)
         {
             float tintMix = theme.Id switch
             {
                 VisualThemeId.NeonGlass => 0.14f,
-                VisualThemeId.FrutigerAero => 0.20f,
+                VisualThemeId.FrutigerAero => 0.18f,
                 VisualThemeId.MonochromeDark => 0.09f,
                 VisualThemeId.MonochromeLight => 0.06f,
                 _ => 0.12f
@@ -57,44 +63,56 @@ public static class UiPrimitives
 
         Raylib.DrawRectangleRounded(rect, roundness, 12, UiTheme.WithAlpha(fill, safeAlpha));
 
-        // Theme-specific glass / gloss / hairline accents
+        // Smooth top-edge specular gradient sheen (replaces the old harsh 44% horizontal cutoff box!)
         if (theme.IsGlossyAero)
         {
-            float glossH = MathF.Max(4f, rect.Height * 0.44f);
-            Rectangle glossRect = new(rect.X + 2f, rect.Y + 2f, MathF.Max(1f, rect.Width - 4f), glossH);
-            float glossRoundness = ComputeRoundness(glossRect, MathF.Max(2f, radius - 2f));
-            Raylib.DrawRectangleRounded(
-                glossRect,
-                glossRoundness,
-                10,
-                new Color((byte)255, (byte)255, (byte)255, (byte)((highlighted ? 54 : 38) * safeAlpha)));
+            float sheenH = MathF.Min(72f, rect.Height * 0.28f);
+            Color topSheen = new Color((byte)195, (byte)245, (byte)255, (byte)((highlighted ? 52 : 34) * safeAlpha));
+            Color fadeZero = new Color((byte)195, (byte)245, (byte)255, (byte)0);
+            Raylib.DrawRectangleGradientV(
+                (int)MathF.Round(rect.X + 4f),
+                (int)MathF.Round(rect.Y + 2f),
+                Math.Max(1, (int)MathF.Round(rect.Width - 8f)),
+                Math.Max(1, (int)MathF.Round(sheenH)),
+                topSheen,
+                fadeZero);
 
-            // Crisp luminous top edge highlight
+            // Crisp luminous aqua top specular rim
             Raylib.DrawLineEx(
-                new Vector2(rect.X + radius * 0.65f, rect.Y + 2f),
-                new Vector2(rect.X + rect.Width - radius * 0.65f, rect.Y + 2f),
-                1.2f,
-                new Color((byte)255, (byte)255, (byte)255, (byte)(125 * safeAlpha)));
+                new Vector2(rect.X + radius * 0.65f, rect.Y + 1.5f),
+                new Vector2(rect.X + rect.Width - radius * 0.65f, rect.Y + 1.5f),
+                1.35f,
+                new Color((byte)225, (byte)252, (byte)255, (byte)(145 * safeAlpha)));
         }
         else if (theme.Id == VisualThemeId.NeonGlass)
         {
+            float sheenH = MathF.Min(54f, rect.Height * 0.22f);
+            Color topSheen = UiTheme.WithAlpha(highlighted ? accent : Color.White, (highlighted ? 0.10f : 0.045f) * safeAlpha);
+            Color fadeZero = UiTheme.WithAlpha(highlighted ? accent : Color.White, 0f);
+            Raylib.DrawRectangleGradientV(
+                (int)MathF.Round(rect.X + 4f),
+                (int)MathF.Round(rect.Y + 2f),
+                Math.Max(1, (int)MathF.Round(rect.Width - 8f)),
+                Math.Max(1, (int)MathF.Round(sheenH)),
+                topSheen,
+                fadeZero);
+
             // Subtle inner glass reflection rim
             Raylib.DrawLineEx(
                 new Vector2(rect.X + radius * 0.7f, rect.Y + 1.5f),
                 new Vector2(rect.X + rect.Width - radius * 0.7f, rect.Y + 1.5f),
-                1.0f,
-                UiTheme.WithAlpha(highlighted ? accent : Color.White, (highlighted ? 0.36f : 0.14f) * safeAlpha));
+                1.1f,
+                UiTheme.WithAlpha(highlighted ? accent : Color.White, (highlighted ? 0.42f : 0.16f) * safeAlpha));
 
             if (highlighted)
             {
-                // Soft outer neon halo + magenta/cyan secondary rim
                 Color haloCol = accentOverride ?? UiTheme.LerpColor(theme.PrimaryAccent, theme.SecondaryAccent, 0.25f);
                 Raylib.DrawRectangleRoundedLinesEx(
                     new Rectangle(rect.X - 1f, rect.Y - 1f, rect.Width + 2f, rect.Height + 2f),
                     roundness,
                     12,
                     3.6f,
-                    UiTheme.WithAlpha(haloCol, 0.22f * safeAlpha));
+                    UiTheme.WithAlpha(haloCol, 0.24f * safeAlpha));
             }
         }
 
@@ -164,7 +182,16 @@ public static class UiPrimitives
         Color border;
         Color textCol;
 
-        if (isPrimary)
+        if (!enabled)
+        {
+            fill = theme.IsLightMode
+                ? new Color(226, 232, 240, 210)
+                : new Color(26, 32, 48, 200);
+            border = UiTheme.WithAlpha(theme.PanelBorder, 0.45f);
+            textCol = theme.TextMuted;
+            renderAlpha = safeAlpha * 0.72f;
+        }
+        else if (isPrimary)
         {
             if (theme.Id == VisualThemeId.MonochromeDark)
             {
@@ -205,7 +232,7 @@ public static class UiPrimitives
             }
         }
 
-        if (isPrimary && !theme.IsLightMode && theme.Id != VisualThemeId.MonochromeDark)
+        if (enabled && isPrimary && !theme.IsLightMode && theme.Id != VisualThemeId.MonochromeDark)
         {
             Raylib.DrawRectangleRoundedLinesEx(
                 new Rectangle(drawRect.X - 1.5f, drawRect.Y - 1.5f, drawRect.Width + 3f, drawRect.Height + 3f),
@@ -217,14 +244,17 @@ public static class UiPrimitives
 
         Raylib.DrawRectangleRounded(drawRect, roundness, 10, UiTheme.WithAlpha(fill, renderAlpha));
 
-        if (theme.IsGlossyAero)
+        if (enabled && (theme.IsGlossyAero || isPrimary))
         {
-            Rectangle gloss = new(drawRect.X + 2f, drawRect.Y + 2f, MathF.Max(1f, drawRect.Width - 4f), drawRect.Height * 0.46f);
-            Raylib.DrawRectangleRounded(
-                gloss,
-                ComputeRoundness(gloss, 9f),
-                8,
-                new Color((byte)255, (byte)255, (byte)255, (byte)((active ? 64 : 42) * renderAlpha)));
+            float sheenH = MathF.Min(28f, drawRect.Height * 0.48f);
+            byte topAlpha = (byte)((theme.IsGlossyAero ? (active ? 58 : 38) : (active ? 44 : 28)) * renderAlpha);
+            Raylib.DrawRectangleGradientV(
+                (int)MathF.Round(drawRect.X + 3f),
+                (int)MathF.Round(drawRect.Y + 2f),
+                Math.Max(1, (int)MathF.Round(drawRect.Width - 6f)),
+                Math.Max(1, (int)MathF.Round(sheenH)),
+                new Color((byte)255, (byte)255, (byte)255, topAlpha),
+                new Color((byte)255, (byte)255, (byte)255, (byte)0));
         }
 
         float borderWidth = theme.Id is VisualThemeId.MonochromeDark or VisualThemeId.MonochromeLight
@@ -232,14 +262,14 @@ public static class UiPrimitives
             : (active ? 1.8f : 1.25f);
         Raylib.DrawRectangleRoundedLinesEx(drawRect, roundness, 10, borderWidth, UiTheme.WithAlpha(border, renderAlpha));
 
-        if (!isPrimary && isSelected)
+        if (!isPrimary && isSelected && enabled)
         {
-            float barH = drawRect.Height * 0.52f;
+            float barW = MathF.Min(drawRect.Width * 0.36f, 44f);
             Raylib.DrawRectangleRounded(
-                new Rectangle(drawRect.X + 5f, drawRect.Y + (drawRect.Height - barH) * 0.5f, 3.5f, barH),
+                new Rectangle(drawRect.X + (drawRect.Width - barW) * 0.5f, drawRect.Y + drawRect.Height - 4f, barW, 2.5f),
                 0.5f,
                 4,
-                UiTheme.WithAlpha(accent, renderAlpha));
+                UiTheme.WithAlpha(accent, 0.92f * renderAlpha));
         }
 
         string safeLabel = font.TruncateWithEllipsis(label, fontSize, drawRect.Width - 20f, bold: isPrimary || active);

@@ -37,6 +37,13 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     private readonly ScreenManager _screens;
     private readonly Action _openSettings;
     private readonly OsuSkinManager? _skins;
+    private readonly ImportBrowserOverlay? _importBrowser;
+
+    private float _animAr = 7.5f;
+    private float _animCs = 4.0f;
+    private float _animOd = 6.5f;
+    private float _animHp = 5.0f;
+    private float _lastMusicEnergy;
 
     private readonly BeatmapGeneratorPipeline _pipeline = new();
     private readonly DemoTrackBundle _demoBundle;
@@ -97,7 +104,8 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         InputManager input,
         ScreenManager screens,
         Action openSettings,
-        OsuSkinManager? skins = null)
+        OsuSkinManager? skins = null,
+        ImportBrowserOverlay? importBrowser = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(audio);
@@ -123,6 +131,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         _screens = screens;
         _openSettings = openSettings;
         _skins = skins;
+        _importBrowser = importBrowser;
 
         _demoBundle = DemoBeatmapFactory.Create(_audio.SampleRate);
         _demoEntry = new LibrarySongEntry
@@ -182,6 +191,16 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         float smooth = 1f - MathF.Exp((float)(-safeDt * 16.0));
         _scrollOffset += (_targetScrollOffset - _scrollOffset) * smooth;
 
+        // Smoothly animate beatmap attribute bars (osu!lazer feel)
+        if (GetSelectedSong() is { } selSong && ResolveBeatmapForSelectedDifficulty(selSong) is { } selMap)
+        {
+            float statLerp = 1f - MathF.Exp((float)(-safeDt * 12.0));
+            _animAr += (selMap.Ar - _animAr) * statLerp;
+            _animCs += (selMap.Cs - _animCs) * statLerp;
+            _animOd += (selMap.Od - _animOd) * statLerp;
+            _animHp += (selMap.Hp - _animHp) * statLerp;
+        }
+
         if (!IsBackgroundJobRunning())
         {
             if (_pendingOpenFileDialog)
@@ -216,10 +235,12 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
         _audio.Mixer.CopySpectrumBars(_spectrumBars);
         float energy = ComputeEnergy(_spectrumBars);
-        float bgDim = Math.Clamp(Math.Max(0.45f, _settings.BackgroundDim * 0.88f), 0f, 1f);
+        _lastMusicEnergy = _lastMusicEnergy * 0.80f + energy * 0.20f;
+        float bgDim = Math.Clamp(Math.Max(0.42f, _settings.BackgroundDim * 0.72f), 0f, 1f);
 
         Texture2D? bgTex = _hasBlurredBg && _blurTargetsCreated ? _blurTargetB.Texture : null;
         ScreenUiHelper.DrawFullScreenBackdrop(bgTex, _shaders, theme, (float)_animTimeSec, energy, bgDim, screenW, screenH);
+        RenderBackdropSpectrumBars(screenW, screenH, theme);
 
         bool modalBlocking = IsBackgroundJobRunning();
         bool overlayBlocking = _screens.HasOverlay || _screens.IsTransitioning;
@@ -672,6 +693,18 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     {
         if (IsBackgroundJobRunning())
             return;
+
+        // Open built-in zero-Alt+Tab in-game file browser directly over the game screen!
+        if (_importBrowser is not null)
+        {
+            _importBrowser.Configure(
+                ImportBrowserFilter.AllSupported,
+                "Importar Músicas (.mp3), Mapas osu! (.osz / .osu) ou Skins (.osk)",
+                DispatchImportByExtension,
+                () => _screens.CloseOverlay());
+            _screens.OpenOverlay(_importBrowser);
+            return;
+        }
 
         string? filePath = NativeFileDialog.OpenMp3FileDialog();
         if (string.IsNullOrWhiteSpace(filePath))
@@ -1339,10 +1372,10 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 bold: true);
         }
 
-        // Import MP3 / .osz / .osk button (defer Win32 file dialog to Update outside BeginDrawing/EndDrawing)
+        // Import button — opens instant in-game file browser (zero Alt+Tab!)
         if (UiPrimitives.DrawButton(
                 layout.ImportButton,
-                "+ MP3 / .osz / .osk",
+                "+ Importar Arquivos",
                 _fonts,
                 theme,
                 isPrimary: false,
@@ -1498,80 +1531,73 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         bool blocked,
         Vector2 mouse)
     {
-        float roundness = UiPrimitives.ComputeRoundness(rect, 12f);
+        float slideShift = isSelected ? 6f : (isHovered ? 3f : 0f);
+        Rectangle drawRect = new(rect.X + slideShift, rect.Y, MathF.Max(60f, rect.Width - slideShift), rect.Height);
+        float roundness = UiPrimitives.ComputeRoundness(drawRect, 12f);
         Color fill = isSelected
-            ? UiTheme.LerpColor(theme.PanelFill, theme.PrimaryAccent, theme.IsLightMode ? 0.12f : 0.22f)
+            ? UiTheme.LerpColor(theme.PanelFill, theme.PrimaryAccent, theme.IsLightMode ? 0.14f : 0.24f)
             : (isHovered
-                ? UiTheme.LerpColor(theme.PanelFill, theme.PrimaryAccent, theme.IsLightMode ? 0.06f : 0.10f)
-                : UiTheme.LerpColor(theme.BackgroundBase, theme.PanelFill, 0.52f));
+                ? UiTheme.LerpColor(theme.PanelFill, theme.PrimaryAccent, theme.IsLightMode ? 0.06f : 0.11f)
+                : UiTheme.LerpColor(theme.BackgroundBase, theme.PanelFill, 0.56f));
 
         Color border = isSelected
             ? theme.PrimaryAccent
-            : (isHovered ? UiTheme.WithAlpha(theme.PrimaryAccent, 0.65f) : theme.PanelBorder);
+            : (isHovered ? UiTheme.WithAlpha(theme.PrimaryAccent, 0.65f) : UiTheme.WithAlpha(theme.PanelBorder, 0.55f));
 
-        Raylib.DrawRectangleRounded(rect, roundness, 10, fill);
-
-        if (theme.IsGlossyAero && (isSelected || isHovered))
-        {
-            Raylib.DrawRectangleRounded(
-                new Rectangle(rect.X + 2f, rect.Y + 2f, rect.Width - 4f, rect.Height * 0.42f),
-                roundness,
-                8,
-                new Color(255, 255, 255, isSelected ? 46 : 28));
-        }
-
-        Raylib.DrawRectangleRoundedLinesEx(rect, roundness, 10, isSelected ? 1.8f : 1.0f, border);
+        Raylib.DrawRectangleRounded(drawRect, roundness, 10, fill);
+        Raylib.DrawRectangleRoundedLinesEx(drawRect, roundness, 10, isSelected ? 1.8f : 1.0f, border);
 
         if (isSelected)
         {
             Raylib.DrawRectangleRounded(
-                new Rectangle(rect.X + 4f, rect.Y + 12f, 4f, rect.Height - 24f),
+                new Rectangle(drawRect.X + 4f, drawRect.Y + 11f, 4.5f, drawRect.Height - 22f),
                 0.5f,
                 4,
                 theme.PrimaryAccent);
         }
 
         // Square cover thumbnail or sleek vinyl emblem
-        Rectangle thumbRect = new(rect.X + 14f, rect.Y + 11f, 60f, 60f);
+        Rectangle thumbRect = new(drawRect.X + 14f, drawRect.Y + 11f, 60f, 60f);
         DrawCoverThumbnail(thumbRect, entry, theme, spinWhenPlaying: false);
 
         float textX = thumbRect.X + thumbRect.Width + 12f;
-        Rectangle deleteRect = new(rect.X + rect.Width - 32f, rect.Y + 10f, 24f, 24f);
+        Rectangle deleteRect = new(drawRect.X + drawRect.Width - 32f, drawRect.Y + 10f, 24f, 24f);
         bool showDelete = !entry.IsBuiltInDemo && (isHovered || isSelected);
-        float titleMaxW = MathF.Max(40f, rect.Width - (textX - rect.X) - (showDelete ? 40f : 14f));
+        float titleMaxW = MathF.Max(40f, drawRect.Width - (textX - drawRect.X) - (showDelete ? 40f : 14f));
 
         string safeTitle = _fonts.TruncateWithEllipsis(
             string.IsNullOrWhiteSpace(entry.Metadata.Title) ? "Sem Título" : entry.Metadata.Title,
             16,
             titleMaxW,
             bold: true);
-        _fonts.DrawText(safeTitle, new Vector2(textX, rect.Y + 11f), 16, theme.TextPrimary, bold: true);
+        _fonts.DrawText(safeTitle, new Vector2(textX, drawRect.Y + 11f), 16, theme.TextPrimary, bold: true);
 
         string safeArtist = _fonts.TruncateWithEllipsis(
             string.IsNullOrWhiteSpace(entry.Metadata.Artist) ? "Artista Desconhecido" : entry.Metadata.Artist,
             13,
             titleMaxW);
-        _fonts.DrawText(safeArtist, new Vector2(textX, rect.Y + 32f), 13, theme.TextMuted);
+        _fonts.DrawText(safeArtist, new Vector2(textX, drawRect.Y + 32f), 13, theme.TextMuted);
 
-        // Bottom badges: BPM + Duration + DEMO tag
+        // Bottom badges: BPM + Duration + Source tag
         string bpmLabel = FormatBpmLabel(entry.Metadata);
         string durLabel = ScreenUiHelper.FormatClockMmSs(entry.Metadata.DurationMs);
-        float badgeY = rect.Y + 54f;
+        float badgeY = drawRect.Y + 54f;
 
         Vector2 bpmSize = _fonts.MeasureText(bpmLabel, 11, bold: true);
-        float bpmPillW = bpmSize.X + 12f;
-        Rectangle bpmPill = new(textX, badgeY, bpmPillW, 19f);
-        Raylib.DrawRectangleRounded(bpmPill, 0.45f, 6, UiTheme.WithAlpha(theme.PrimaryAccent, theme.IsLightMode ? 0.12f : 0.18f));
-        _fonts.DrawTextCentered(bpmLabel, new Vector2(bpmPill.X + bpmPillW * 0.5f, bpmPill.Y + 9.5f), 11, theme.PrimaryAccent, bold: true);
+        float bpmPillW = bpmSize.X + 14f;
+        Rectangle bpmPill = new(textX, badgeY, bpmPillW, 20f);
+        Raylib.DrawRectangleRounded(bpmPill, 0.45f, 6, UiTheme.WithAlpha(theme.PrimaryAccent, theme.IsLightMode ? 0.14f : 0.22f));
+        _fonts.DrawTextCentered(bpmLabel, new Vector2(bpmPill.X + bpmPillW * 0.5f, bpmPill.Y + 10f), 11, theme.IsLightMode ? theme.TextPrimary : theme.TextPrimary, bold: true);
 
-        _fonts.DrawText(durLabel, new Vector2(textX + bpmPillW + 8f, badgeY + 2f), 12, theme.TextMuted);
+        _fonts.DrawText(durLabel, new Vector2(textX + bpmPillW + 8f, badgeY + 3f), 12, theme.TextMuted);
 
-        if (entry.IsBuiltInDemo)
-        {
-            Rectangle demoPill = new(rect.X + rect.Width - 58f, badgeY, 46f, 19f);
-            Raylib.DrawRectangleRounded(demoPill, 0.45f, 6, UiTheme.WithAlpha(theme.SecondaryAccent, theme.IsLightMode ? 0.14f : 0.22f));
-            _fonts.DrawTextCentered("DEMO", new Vector2(demoPill.X + 23f, demoPill.Y + 9.5f), 11, theme.SecondaryAccent, bold: true);
-        }
+        string sourceTag = entry.IsBuiltInDemo ? "DEMO" : (entry.Metadata.IsImportedOsu ? "OSU!" : $"IA v{entry.Metadata.GeneratorVersion}");
+        Color tagCol = entry.IsBuiltInDemo ? theme.EasyColor : (entry.Metadata.IsImportedOsu ? theme.SecondaryAccent : theme.PrimaryAccent);
+        float tagW = _fonts.MeasureText(sourceTag, 11, bold: true).X + 14f;
+        Rectangle tagPill = new(drawRect.X + drawRect.Width - tagW - 12f, badgeY, tagW, 20f);
+        Raylib.DrawRectangleRounded(tagPill, 0.45f, 6, UiTheme.WithAlpha(tagCol, theme.IsLightMode ? 0.15f : 0.24f));
+        Raylib.DrawRectangleRoundedLinesEx(tagPill, 0.45f, 6, 1f, UiTheme.WithAlpha(tagCol, 0.65f));
+        _fonts.DrawTextCentered(sourceTag, new Vector2(tagPill.X + tagW * 0.5f, tagPill.Y + 10f), 11, theme.IsLightMode ? theme.TextPrimary : Color.White, bold: true);
 
         if (showDelete)
         {
@@ -1607,54 +1633,94 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
     private void RenderRightDetails(MenuLayout layout, UiTheme theme, bool blocked)
     {
-        UiPrimitives.DrawGlassPanel(layout.RightPanel, theme, radius: 16f);
+        UiPrimitives.DrawGlassPanel(layout.RightPanel, theme, radius: 18f);
 
         LibrarySongEntry? entry = GetSelectedSong();
         if (entry is null)
             return;
 
         Beatmap? activeMap = ResolveBeatmapForSelectedDifficulty(entry);
-        float pad = 22f;
+        PlayScoreRecord? activeBest = activeMap is not null ? entry.GetBestScore(activeMap) : null;
+        float pad = 24f;
         float innerX = layout.RightPanel.X + pad;
         float innerW = layout.RightPanel.Width - pad * 2f;
         float y = layout.RightPanel.Y + pad;
 
-        // 1. Hero Cover + Song Metadata
-        float coverSize = layout.IsCompact ? 96f : 118f;
-        Rectangle heroCover = new(innerX, y, coverSize, coverSize);
+        // 1. Cinematic Hero Banner Card (Cover Art + Big Title + Metadata Pills + Personal Best Showcase!)
+        float heroH = layout.IsCompact ? 132f : 178f;
+        Rectangle heroCard = new(innerX, y, innerW, heroH);
+        float heroRound = UiPrimitives.ComputeRoundness(heroCard, 16f);
+        Color heroBg = theme.IsLightMode
+            ? UiTheme.LerpColor(theme.PanelFill, theme.PrimaryAccent, 0.06f)
+            : new Color((byte)6, (byte)10, (byte)20, (byte)155);
+        Raylib.DrawRectangleRounded(heroCard, heroRound, 10, heroBg);
+        Raylib.DrawRectangleGradientH(
+            (int)MathF.Round(heroCard.X + 2f),
+            (int)MathF.Round(heroCard.Y + 2f),
+            Math.Max(1, (int)MathF.Round(heroCard.Width * 0.55f)),
+            Math.Max(1, (int)MathF.Round(heroCard.Height - 4f)),
+            UiTheme.WithAlpha(theme.PrimaryAccent, theme.IsLightMode ? 0.08f : 0.13f),
+            UiTheme.WithAlpha(theme.PrimaryAccent, 0f));
+        Raylib.DrawRectangleRoundedLinesEx(heroCard, heroRound, 10, 1.15f, UiTheme.WithAlpha(theme.PanelBorder, 0.55f));
+
+        float coverPad = 16f;
+        float coverSize = heroH - coverPad * 2f;
+        Rectangle heroCover = new(heroCard.X + coverPad, heroCard.Y + coverPad, coverSize, coverSize);
         DrawCoverThumbnail(heroCover, entry, theme, spinWhenPlaying: _audio.Mixer.IsMusicPlaying);
+        Raylib.DrawRectangleRoundedLinesEx(heroCover, UiPrimitives.ComputeRoundness(heroCover, 12f), 10, 1.6f, UiTheme.WithAlpha(theme.PrimaryAccent, 0.72f));
 
-        float metaX = heroCover.X + coverSize + 18f;
-        float metaW = MathF.Max(120f, innerX + innerW - metaX);
+        // Right-side Personal Best Showcase inside Hero Banner
+        float pbW = layout.IsCompact ? 0f : Math.Clamp(innerW * 0.24f, 200f, 260f);
+        Rectangle pbRect = new(heroCard.X + heroCard.Width - coverPad - pbW, heroCard.Y + coverPad, pbW, coverSize);
 
+        float metaX = heroCover.X + coverSize + 20f;
+        float metaRight = pbW > 0f ? pbRect.X - 18f : heroCard.X + heroCard.Width - coverPad;
+        float metaW = MathF.Max(140f, metaRight - metaX);
+
+        int titleSize = layout.IsCompact ? 24 : 32;
         string safeTitle = _fonts.TruncateWithEllipsis(
             string.IsNullOrWhiteSpace(entry.Metadata.Title) ? "Sem Título" : entry.Metadata.Title,
-            layout.IsCompact ? 24 : 28,
+            titleSize,
             metaW,
             bold: true);
-        _fonts.DrawText(safeTitle, new Vector2(metaX, y + 2f), layout.IsCompact ? 24 : 28, theme.TextPrimary, bold: true);
+        _fonts.DrawText(safeTitle, new Vector2(metaX, heroCard.Y + coverPad + 4f), titleSize, theme.TextPrimary, bold: true);
 
-        string artistAlbum = string.IsNullOrWhiteSpace(entry.Metadata.Album)
+        bool albumMentionsMapper = !string.IsNullOrWhiteSpace(entry.Metadata.Album) &&
+            entry.Metadata.Album.Contains("Mapped by", StringComparison.OrdinalIgnoreCase);
+        string artistAlbum = string.IsNullOrWhiteSpace(entry.Metadata.Album) || albumMentionsMapper
             ? entry.Metadata.Artist
             : $"{entry.Metadata.Artist}  ·  {entry.Metadata.Album}";
         if (string.IsNullOrWhiteSpace(artistAlbum))
             artistAlbum = "Artista Desconhecido";
-        string safeArtist = _fonts.TruncateWithEllipsis(artistAlbum, 16, metaW);
-        _fonts.DrawText(safeArtist, new Vector2(metaX, y + (layout.IsCompact ? 34f : 38f)), 16, theme.TextMuted);
+        string safeArtist = _fonts.TruncateWithEllipsis(artistAlbum, 17, metaW);
+        _fonts.DrawText(safeArtist, new Vector2(metaX, heroCard.Y + coverPad + (layout.IsCompact ? 38f : 48f)), 17, theme.TextMuted);
 
-        // Metadata badges row
-        float pillsY = y + coverSize - 32f;
+        if (activeMap is not null && !string.IsNullOrWhiteSpace(activeMap.Creator))
+        {
+            _fonts.DrawText(
+                _fonts.TruncateWithEllipsis($"Mapeado por {activeMap.Creator}", 13, metaW),
+                new Vector2(metaX, heroCard.Y + coverPad + (layout.IsCompact ? 62f : 76f)),
+                13,
+                UiTheme.WithAlpha(theme.PrimaryAccent, 0.92f),
+                bold: true);
+        }
+
+        // Crisp high-contrast metadata pills at bottom of hero info
+        float pillsY = heroCard.Y + heroCard.Height - coverPad - 30f;
         float px = metaX;
         px += DrawInfoPill(px, pillsY, FormatBpmLabel(entry.Metadata), theme.PrimaryAccent, theme) + 8f;
         px += DrawInfoPill(px, pillsY, ScreenUiHelper.FormatClockMmSs(entry.Metadata.DurationMs), theme.SecondaryAccent, theme) + 8f;
         if (activeMap is not null)
             px += DrawInfoPill(px, pillsY, $"★ {activeMap.StarRating:F2}", ScreenUiHelper.GetDifficultyColor(activeMap.Difficulty, theme), theme) + 8f;
-        if (entry.IsBuiltInDemo)
-            DrawInfoPill(px, pillsY, "DEMO", theme.EasyColor, theme);
+        string modeTag = entry.IsBuiltInDemo ? "DEMO" : (entry.Metadata.IsImportedOsu ? "MAPA OSU!" : $"IA DSP v{entry.Metadata.GeneratorVersion}");
+        DrawInfoPill(px, pillsY, modeTag, theme.EasyColor, theme);
 
-        // 2. Interactive Waveform Preview
-        float waveY = y + coverSize + (layout.IsCompact ? 14f : 18f);
-        float waveH = layout.IsCompact ? 68f : 82f;
+        if (pbW > 0f)
+            RenderPersonalBestShowcase(pbRect, activeBest, activeMap, theme);
+
+        // 2. Interactive Glowing Waveform Scrubber
+        float waveY = heroCard.Y + heroCard.Height + (layout.IsCompact ? 14f : 20f);
+        float waveH = layout.IsCompact ? 66f : 86f;
 
         double totalMs = _audio.Mixer.MusicDurationMs > 1.0
             ? _audio.Mixer.MusicDurationMs
@@ -1662,12 +1728,11 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         double curMs = _previewStartedForCurrent ? Math.Clamp(_audio.Clock.CurrentTimeMs, 0.0, totalMs) : entry.Metadata.PreviewTimeMs;
         float progress01 = (float)Math.Clamp(curMs / totalMs, 0.0, 1.0);
 
-        string waveHeader = "PREVIEW DE ÁUDIO (clique na onda para navegar)";
-        _fonts.DrawText(waveHeader, new Vector2(innerX, waveY), 12, theme.TextMuted, bold: true);
+        _fonts.DrawText("PREVIEW DE ÁUDIO  •  clique na forma de onda para pular", new Vector2(innerX + 2f, waveY), 12, theme.TextMuted, bold: true);
         string clockText = $"{ScreenUiHelper.FormatClockMmSs(curMs)} / {ScreenUiHelper.FormatClockMmSs(totalMs)}";
-        _fonts.DrawTextRight(clockText, new Vector2(innerX + innerW, waveY), 12, theme.PrimaryAccent, bold: true);
+        _fonts.DrawTextRight(clockText, new Vector2(innerX + innerW - 2f, waveY), 13, theme.PrimaryAccent, bold: true);
 
-        Rectangle waveRect = new(innerX, waveY + 18f, innerW, waveH);
+        Rectangle waveRect = new(innerX, waveY + 20f, innerW, waveH);
         float? clickedProgress = UiPrimitives.DrawWaveformWidget(
             waveRect,
             entry.Metadata.WaveformPeaks,
@@ -1699,10 +1764,11 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             }
         }
 
-        // 3. Difficulty Cards (3 procedural cards OR 1..N authentic osu! difficulty cards)
+        // 3. Difficulty Selector Cards
         float diffY = waveRect.Y + waveRect.Height + (layout.IsCompact ? 14f : 18f);
-        float diffH = layout.IsCompact ? 106f : 126f;
-        float diffGap = 12f;
+        float diffH = layout.IsCompact ? 102f : 128f;
+        float diffGap = 14f;
+        float diffExtraFooterH = 0f;
 
         if (entry.Metadata.IsImportedOsu)
         {
@@ -1730,7 +1796,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             }
             else
             {
-                // Scrollable horizontal strip for .osz packs with 4+ difficulties
+                diffExtraFooterH = 20f;
                 Rectangle stripViewport = new(innerX, diffY, innerW, diffH);
                 float totalW = osuMaps.Count * cardW + (osuMaps.Count - 1) * diffGap;
                 float maxScroll = MathF.Max(0f, totalW - innerW);
@@ -1744,12 +1810,17 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 }
                 _osuDiffScrollOffset = Math.Clamp(_osuDiffScrollOffset, 0f, maxScroll);
 
-                Raylib.BeginScissorMode((int)stripViewport.X, (int)stripViewport.Y, (int)stripViewport.Width, (int)stripViewport.Height);
+                // Pad scissor vertically so rounded card bottom border & drop shadow never clip!
+                Raylib.BeginScissorMode(
+                    (int)MathF.Floor(stripViewport.X - 4f),
+                    (int)MathF.Floor(stripViewport.Y - 6f),
+                    (int)MathF.Ceiling(stripViewport.Width + 8f),
+                    (int)MathF.Ceiling(stripViewport.Height + 16f));
                 for (int i = 0; i < osuMaps.Count; i++)
                 {
                     Beatmap map = osuMaps[i];
                     Rectangle cardRect = new(innerX + i * (cardW + diffGap) - _osuDiffScrollOffset, diffY, cardW, diffH);
-                    if (cardRect.X + cardRect.Width < stripViewport.X || cardRect.X > stripViewport.X + stripViewport.Width)
+                    if (cardRect.X + cardRect.Width < stripViewport.X - 6f || cardRect.X > stripViewport.X + stripViewport.Width + 6f)
                         continue;
 
                     PlayScoreRecord? bestScore = entry.GetBestScore(map);
@@ -1763,6 +1834,17 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                     }
                 }
                 Raylib.EndScissorMode();
+
+                // Horizontal scroll indicator + count hint so extra difficulties are obvious
+                float indY = diffY + diffH + 10f;
+                string hint = $"{osuMaps.Count} dificuldades  •  role o mouse sobre os cards para ver mais";
+                _fonts.DrawText(hint, new Vector2(innerX + 2f, indY - 4f), 11, theme.TextMuted);
+                float trackW = Math.Clamp(innerW * 0.34f, 140f, 280f);
+                float trackX = innerX + innerW - trackW;
+                Raylib.DrawRectangleRounded(new Rectangle(trackX, indY, trackW, 4.5f), 0.5f, 4, UiTheme.WithAlpha(theme.PanelBorder, 0.32f));
+                float thumbW = Math.Clamp((innerW / totalW) * trackW, 34f, trackW);
+                float thumbX = trackX + (maxScroll > 1f ? (_osuDiffScrollOffset / maxScroll) * (trackW - thumbW) : 0f);
+                Raylib.DrawRectangleRounded(new Rectangle(thumbX, indY, thumbW, 4.5f), 0.5f, 4, theme.PrimaryAccent);
             }
         }
         else
@@ -1786,60 +1868,98 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             }
         }
 
-        // 4. Stat Pills Row (AR, CS, OD, HP, Objects)
-        float statsY = diffY + diffH + (layout.IsCompact ? 12f : 16f);
-        float statsH = 44f;
-        if (activeMap is not null)
+        // 4. Bottom Action Row Geometry (calculated first so the dynamic stats dashboard cleanly fills the exact middle space!)
+        float btnH = 56f;
+        float actionY = layout.RightPanel.Y + layout.RightPanel.Height - btnH - pad;
+
+        // 5. Dynamic Beatmap Stats & Composition Dashboard (ZERO DEAD VOID!)
+        float dashTop = diffY + diffH + diffExtraFooterH + (layout.IsCompact ? 12f : 16f);
+        float dashAvailH = actionY - dashTop - 16f;
+        if (activeMap is not null && dashAvailH >= 72f)
         {
-            float statGap = 10f;
-            float statW = (innerW - statGap * 4f) / 5f;
-            DrawStatPill(new Rectangle(innerX, statsY, statW, statsH), "AR", $"{activeMap.Ar:F1}", theme);
-            DrawStatPill(new Rectangle(innerX + (statW + statGap), statsY, statW, statsH), "CS", $"{activeMap.Cs:F1}", theme);
-            DrawStatPill(new Rectangle(innerX + 2f * (statW + statGap), statsY, statW, statsH), "OD", $"{activeMap.Od:F1}", theme);
-            DrawStatPill(new Rectangle(innerX + 3f * (statW + statGap), statsY, statW, statsH), "HP", $"{activeMap.Hp:F1}", theme);
-            DrawStatPill(new Rectangle(innerX + 4f * (statW + statGap), statsY, statW, statsH), "OBJETOS", activeMap.Objects.Count.ToString(), theme);
+            RenderBeatmapStatsDashboard(
+                new Rectangle(innerX, dashTop, innerW, dashAvailH),
+                activeMap,
+                entry.Metadata,
+                theme,
+                blocked);
         }
 
-        // 5. Bottom Action Row: Regerar + Shortcut hint + PLAY
-        float btnH = 52f;
-        float actionY = layout.RightPanel.Y + layout.RightPanel.Height - btnH - pad;
-        float regenW = Math.Clamp(innerW * 0.24f, 130f, 180f);
-        float playW = Math.Clamp(innerW * 0.34f, 180f, 250f);
+        // 6. Sleek Bottom Action Dock: Regenerate/Update + Active Skin Quick Pill + Hero PLAY Button
+        float regenW = Math.Clamp(innerW * 0.21f, 140f, 196f);
+        float playW = Math.Clamp(innerW * 0.30f, 200f, 275f);
 
         Rectangle regenRect = new(innerX, actionY, regenW, btnH);
         bool canRegen = !blocked && !entry.IsBuiltInDemo && !entry.Metadata.IsImportedOsu;
+        bool needsUpgrade = !entry.IsBuiltInDemo && !entry.Metadata.IsImportedOsu
+            && entry.Metadata.GeneratorVersion < BeatmapGeneratorPipeline.CurrentGeneratorVersion;
         string regenLabel = entry.IsBuiltInDemo
             ? "Demo Fixo"
             : (entry.Metadata.IsImportedOsu
-                ? "Mapa osu!"
-                : (entry.Metadata.GeneratorVersion < BeatmapGeneratorPipeline.CurrentGeneratorVersion ? "Atualizar Mapa" : "Regerar"));
+                ? "Mapa Oficial osu!"
+                : (needsUpgrade ? "Atualizar Mapa (v3)" : "Novo Layout"));
         if (UiPrimitives.DrawButton(
                 regenRect,
                 regenLabel,
                 _fonts,
                 theme,
                 isPrimary: false,
-                isSelected: false,
+                isSelected: needsUpgrade,
+                accentOverride: needsUpgrade ? theme.SecondaryAccent : null,
                 audio: _audio,
-                fontSize: 16,
+                fontSize: 15,
                 enabled: canRegen) && canRegen)
         {
             StartRegeneratePipeline(entry);
         }
 
-        float hintMaxW = MathF.Max(0f, innerW - regenW - playW - 24f);
-        if (hintMaxW >= 120f)
+        // Middle quick info: Active Skin clickable badge + shortcut hint
+        float midX = regenRect.X + regenW + 14f;
+        float midW = MathF.Max(0f, (innerX + innerW - playW - 14f) - midX);
+        if (midW >= 180f)
         {
-            string hint = _fonts.TruncateWithEllipsis("Enter: Jogar   ·   Ctrl+O: Config", 13, hintMaxW);
-            _fonts.DrawTextCentered(
-                hint,
-                new Vector2(regenRect.X + regenW + (innerW - regenW - playW) * 0.5f, actionY + btnH * 0.5f),
-                13,
-                theme.TextMuted);
+            string skinName = _skins?.ActiveDisplayName ?? "Padrão";
+            string skinText = _fonts.TruncateWithEllipsis($"Skin: {skinName}", 13, midW - 16f, bold: true);
+            Rectangle skinBtn = new(midX, actionY + 8f, MathF.Min(midW, 250f), 40f);
+            if (UiPrimitives.DrawButton(
+                    skinBtn,
+                    skinText,
+                    _fonts,
+                    theme,
+                    isPrimary: false,
+                    isSelected: _skins?.HasActiveCustomSkin == true,
+                    audio: _audio,
+                    fontSize: 13,
+                    enabled: !blocked) && !blocked)
+            {
+                _openSettings();
+            }
+
+            float remainW = midW - skinBtn.Width - 12f;
+            if (remainW >= 145f)
+            {
+                _fonts.DrawText(
+                    "Enter: Jogar  •  Ctrl+O: Config",
+                    new Vector2(skinBtn.X + skinBtn.Width + 14f, actionY + 20f),
+                    13,
+                    theme.TextMuted);
+            }
         }
 
+        // Large glowing Hero PLAY CTA button with subtle audio-reactive aura!
         Rectangle playRect = new(innerX + innerW - playW, actionY, playW, btnH);
-        string playLabel = _pendingLaunchOnDecode ? "CARREGANDO..." : "   PLAY";
+        if (!theme.IsLightMode && activeMap is not null)
+        {
+            float pulse = 1.5f + _lastMusicEnergy * 4.5f;
+            Raylib.DrawRectangleRoundedLinesEx(
+                new Rectangle(playRect.X - pulse, playRect.Y - pulse, playRect.Width + pulse * 2f, playRect.Height + pulse * 2f),
+                UiPrimitives.ComputeRoundness(playRect, 14f),
+                12,
+                3.0f,
+                UiTheme.WithAlpha(theme.PrimaryAccent, 0.22f + _lastMusicEnergy * 0.28f));
+        }
+
+        string playLabel = _pendingLaunchOnDecode ? "CARREGANDO..." : "   JOGAR";
         if (UiPrimitives.DrawButton(
                 playRect,
                 playLabel,
@@ -1848,7 +1968,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 isPrimary: true,
                 isSelected: false,
                 audio: _audio,
-                fontSize: 20,
+                fontSize: 21,
                 enabled: !blocked && activeMap is not null) && !blocked && activeMap is not null)
         {
             LaunchSelectedGameplay();
@@ -1863,7 +1983,262 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 VisualThemeId.NeonGlass => new Color(8, 12, 22, 255),
                 _ => Color.White
             };
-            DrawPlayTriangle(new Vector2(playRect.X + playRect.Width * 0.5f - 40f, playRect.Y + btnH * 0.5f), 7.5f, iconCol);
+            DrawPlayTriangle(new Vector2(playRect.X + playRect.Width * 0.5f - 46f, playRect.Y + btnH * 0.5f), 8.0f, iconCol);
+        }
+    }
+
+    private void RenderPersonalBestShowcase(Rectangle rect, PlayScoreRecord? best, Beatmap? map, UiTheme theme)
+    {
+        float round = UiPrimitives.ComputeRoundness(rect, 12f);
+        Color bg = theme.IsLightMode
+            ? new Color(255, 255, 255, 190)
+            : new Color(12, 18, 34, 195);
+        Color accent = map is not null ? ScreenUiHelper.GetDifficultyColor(map.Difficulty, theme) : theme.PrimaryAccent;
+
+        Raylib.DrawRectangleRounded(rect, round, 8, bg);
+        Raylib.DrawRectangleRoundedLinesEx(rect, round, 8, 1.1f, UiTheme.WithAlpha(best is not null ? accent : theme.PanelBorder, 0.60f));
+
+        _fonts.DrawText("SEU RECORDE", new Vector2(rect.X + 14f, rect.Y + 12f), 11, theme.TextMuted, bold: true);
+
+        if (best is not null)
+        {
+            string gradeStr = best.Grade.ToString();
+            Color gradeCol = best.Grade switch
+            {
+                Grade.SS => new Color(250, 204, 21, 255),
+                Grade.S => theme.PrimaryAccent,
+                Grade.A => theme.EasyColor,
+                Grade.B => theme.NormalColor,
+                _ => theme.HardColor
+            };
+
+            Vector2 gCenter = new(rect.X + 42f, rect.Y + rect.Height * 0.5f + 10f);
+            if (!theme.IsLightMode)
+                Raylib.DrawCircleV(gCenter, 28f, UiTheme.WithAlpha(gradeCol, 0.18f));
+            _fonts.DrawTextCentered(gradeStr, gCenter, 36, gradeCol, bold: true);
+
+            float infoX = rect.X + 82f;
+            _fonts.DrawText(ScreenUiHelper.FormatScore8(best.Score), new Vector2(infoX, rect.Y + 42f), 18, theme.TextPrimary, bold: true);
+            _fonts.DrawText($"{best.Accuracy:F2}%", new Vector2(infoX, rect.Y + 68f), 15, theme.PrimaryAccent, bold: true);
+            _fonts.DrawText($"Combo máx: {best.MaxCombo}x", new Vector2(infoX, rect.Y + 94f), 12, theme.TextMuted);
+        }
+        else
+        {
+            _fonts.DrawTextCentered(
+                "SEM RECORDE",
+                new Vector2(rect.X + rect.Width * 0.5f, rect.Y + rect.Height * 0.5f + 2f),
+                15,
+                theme.TextPrimary,
+                bold: true);
+            _fonts.DrawTextCentered(
+                "Jogue esta dificuldade",
+                new Vector2(rect.X + rect.Width * 0.5f, rect.Y + rect.Height * 0.5f + 26f),
+                12,
+                theme.TextMuted);
+        }
+    }
+
+    private void RenderBeatmapStatsDashboard(
+        Rectangle rect,
+        Beatmap map,
+        BeatmapSetMetadata metadata,
+        UiTheme theme,
+        bool blocked)
+    {
+        float gap = 12f;
+        bool hasSecondRow = rect.Height >= 178f;
+        float topRowH = hasSecondRow ? MathF.Min(92f, rect.Height * 0.44f) : rect.Height;
+
+        // Top sub-row: 4 Animated Stat Bar Cards (AR, CS, OD, HP)
+        float cardW = (rect.Width - gap * 3f) / 4f;
+        DrawAnimatedStatBarCard(new Rectangle(rect.X, rect.Y, cardW, topRowH), "AR", "Velocidade", _animAr, 10f, theme.PrimaryAccent, theme);
+        DrawAnimatedStatBarCard(new Rectangle(rect.X + (cardW + gap), rect.Y, cardW, topRowH), "CS", "Tamanho", _animCs, 10f, theme.SecondaryAccent, theme);
+        DrawAnimatedStatBarCard(new Rectangle(rect.X + 2f * (cardW + gap), rect.Y, cardW, topRowH), "OD", "Precisão", _animOd, 10f, theme.EasyColor, theme);
+        DrawAnimatedStatBarCard(new Rectangle(rect.X + 3f * (cardW + gap), rect.Y, cardW, topRowH), "HP", "Vida", _animHp, 10f, theme.HardColor, theme);
+
+        if (!hasSecondRow)
+            return;
+
+        // Bottom sub-row: Object Composition Card + Quick Controls & Active Setup Card
+        float row2Y = rect.Y + topRowH + gap;
+        float row2H = MathF.Max(82f, rect.Height - topRowH - gap);
+        float halfW = (rect.Width - gap) * 0.5f;
+
+        // Left card: Beatmap Object Composition (Circles / Sliders / Spinners / Summary)
+        Rectangle compRect = new(rect.X, row2Y, halfW, row2H);
+        float compRound = UiPrimitives.ComputeRoundness(compRect, 14f);
+        Color cardFill = theme.IsLightMode
+            ? UiTheme.LerpColor(theme.PanelFill, theme.BackgroundBase, 0.25f)
+            : new Color(8, 13, 24, 155);
+        Raylib.DrawRectangleRounded(compRect, compRound, 8, cardFill);
+        Raylib.DrawRectangleRoundedLinesEx(compRect, compRound, 8, 1f, UiTheme.WithAlpha(theme.PanelBorder, 0.45f));
+
+        int circles = 0, sliders = 0, spinners = 0;
+        for (int i = 0; i < map.Objects.Count; i++)
+        {
+            if (map.Objects[i] is HitCircle) circles++;
+            else if (map.Objects[i] is Slider) sliders++;
+            else if (map.Objects[i] is Spinner) spinners++;
+        }
+        int totalObjs = Math.Max(1, map.Objects.Count);
+        double durSec = Math.Max(1.0, metadata.DurationMs / 1000.0);
+        double nps = map.Objects.Count / durSec;
+
+        _fonts.DrawText("COMPOSIÇÃO DO MAPA", new Vector2(compRect.X + 16f, compRect.Y + 12f), 11, theme.TextMuted, bold: true);
+        _fonts.DrawTextRight($"{nps:F1} notas/s", new Vector2(compRect.X + compRect.Width - 16f, compRect.Y + 12f), 12, theme.PrimaryAccent, bold: true);
+
+        // Segmented proportion bar
+        float segX = compRect.X + 16f;
+        float segW = compRect.Width - 32f;
+        float segY = compRect.Y + 34f;
+        float segH = 9f;
+        float cW = segW * ((float)circles / totalObjs);
+        float sW = segW * ((float)sliders / totalObjs);
+        float pW = MathF.Max(0f, segW - cW - sW);
+
+        Raylib.DrawRectangleRounded(new Rectangle(segX, segY, segW, segH), 0.5f, 6, UiTheme.WithAlpha(theme.PanelBorder, 0.28f));
+        if (cW > 2f) Raylib.DrawRectangleRounded(new Rectangle(segX, segY, cW, segH), 0.5f, 6, theme.PrimaryAccent);
+        if (sW > 2f) Raylib.DrawRectangleRounded(new Rectangle(segX + cW, segY, sW, segH), 0.5f, 6, theme.SecondaryAccent);
+        if (pW > 2f) Raylib.DrawRectangleRounded(new Rectangle(segX + cW + sW, segY, pW, segH), 0.5f, 6, theme.EasyColor);
+
+        // Row 1 metrics
+        float legY = segY + 18f;
+        float colW = segW / 3f;
+        DrawMiniLegend(segX, legY, "Círculos", circles.ToString(), theme.PrimaryAccent, theme);
+        DrawMiniLegend(segX + colW, legY, "Sliders", sliders.ToString(), theme.SecondaryAccent, theme);
+        DrawMiniLegend(segX + colW * 2f, legY, "Spinners", spinners.ToString(), theme.EasyColor, theme);
+
+        // Row 2 metrics when space allows (eliminates lower dark void inside card!)
+        if (row2H >= 134f)
+        {
+            float divY = legY + 46f;
+            Raylib.DrawLineEx(
+                new Vector2(segX, divY),
+                new Vector2(segX + segW, divY),
+                1f,
+                UiTheme.WithAlpha(theme.PanelBorder, 0.24f));
+
+            float r2Y = divY + 10f;
+            string bpmShort = FormatBpmLabel(metadata).Replace(" BPM", "");
+            DrawMiniLegend(segX, r2Y, "Total Objetos", map.Objects.Count.ToString(), theme.TextMuted, theme);
+            DrawMiniLegend(segX + colW, r2Y, "Duração", ScreenUiHelper.FormatClockMmSs(metadata.DurationMs), theme.TextMuted, theme);
+            DrawMiniLegend(segX + colW * 2f, r2Y, "BPM", bpmShort, theme.TextMuted, theme);
+        }
+
+        // Right card: Quick Controls & Active Setup Card
+        Rectangle infoRect = new(rect.X + halfW + gap, row2Y, halfW, row2H);
+        Raylib.DrawRectangleRounded(infoRect, compRound, 8, cardFill);
+        Raylib.DrawRectangleRoundedLinesEx(infoRect, compRound, 8, 1f, UiTheme.WithAlpha(theme.PanelBorder, 0.45f));
+
+        _fonts.DrawText("SEU SETUP ATIVO", new Vector2(infoRect.X + 16f, infoRect.Y + 12f), 11, theme.TextMuted, bold: true);
+        _fonts.DrawTextRight(theme.DisplayName, new Vector2(infoRect.X + infoRect.Width - 16f, infoRect.Y + 12f), 11, theme.PrimaryAccent, bold: true);
+
+        string k1 = InputManager.GetKeyDisplayName(_settings.Key1);
+        string k2 = InputManager.GetKeyDisplayName(_settings.Key2);
+        string sens = $"{_settings.MouseSensitivity:F2}x";
+        string fpsStr = _settings.FpsCap == FpsCapMode.Uncapped ? "Sem limite" : _settings.FpsCap.ToString().Replace("Fps", "") + " FPS";
+
+        float iy = infoRect.Y + 34f;
+        float iCol = (infoRect.Width - 32f) / 3f;
+        DrawMiniLegend(infoRect.X + 16f, iy, "Teclas", $"{k1} / {k2}", theme.PrimaryAccent, theme);
+        DrawMiniLegend(infoRect.X + 16f + iCol, iy, "Sensib.", sens, theme.SecondaryAccent, theme);
+        DrawMiniLegend(infoRect.X + 16f + iCol * 2f, iy, "FPS", fpsStr, theme.EasyColor, theme);
+
+        if (row2H >= 134f)
+        {
+            float divY = iy + 46f;
+            Raylib.DrawLineEx(
+                new Vector2(infoRect.X + 16f, divY),
+                new Vector2(infoRect.X + infoRect.Width - 16f, divY),
+                1f,
+                UiTheme.WithAlpha(theme.PanelBorder, 0.24f));
+
+            float r2Y = divY + 10f;
+            string dispLabel = _settings.DisplayMode == DisplayMode.BorderlessFullscreen ? "Tela Cheia" : "Janela";
+            string dimLabel = $"{(int)MathF.Round(_settings.BackgroundDim * 100f)}%";
+            string nfLabel = _settings.NoFailEnabled ? "Ativo" : "Off";
+            DrawMiniLegend(infoRect.X + 16f, r2Y, "Exibição", dispLabel, theme.TextMuted, theme);
+            DrawMiniLegend(infoRect.X + 16f + iCol, r2Y, "Fundo Dim", dimLabel, theme.TextMuted, theme);
+            DrawMiniLegend(infoRect.X + 16f + iCol * 2f, r2Y, "No-Fail", nfLabel, _settings.NoFailEnabled ? theme.EasyColor : theme.TextMuted, theme);
+        }
+        else if (row2H >= 102f)
+        {
+            _fonts.DrawText(
+                _fonts.TruncateWithEllipsis("Arraste .mp3, .osz ou .osk direto na janela ou clique em '+ Importar Arquivos'.", 12, infoRect.Width - 32f),
+                new Vector2(infoRect.X + 16f, infoRect.Y + row2H - 22f),
+                12,
+                theme.TextMuted);
+        }
+
+        _ = blocked;
+    }
+
+    private void DrawAnimatedStatBarCard(
+        Rectangle rect,
+        string code,
+        string subtitle,
+        float value,
+        float maxValue,
+        Color accent,
+        UiTheme theme)
+    {
+        float round = UiPrimitives.ComputeRoundness(rect, 13f);
+        Color fill = theme.IsLightMode
+            ? UiTheme.LerpColor(theme.PanelFill, theme.BackgroundBase, 0.25f)
+            : new Color(8, 13, 24, 155);
+        Raylib.DrawRectangleRounded(rect, round, 8, fill);
+        Raylib.DrawRectangleRoundedLinesEx(rect, round, 8, 1f, UiTheme.WithAlpha(theme.PanelBorder, 0.45f));
+
+        _fonts.DrawText(code, new Vector2(rect.X + 14f, rect.Y + 12f), 14, accent, bold: true);
+        _fonts.DrawText(subtitle, new Vector2(rect.X + 14f, rect.Y + 31f), 11, theme.TextMuted);
+        _fonts.DrawTextRight($"{value:F1}", new Vector2(rect.X + rect.Width - 14f, rect.Y + 14f), 22, theme.TextPrimary, bold: true);
+
+        // Smooth glowing progress bar
+        float barX = rect.X + 14f;
+        float barW = MathF.Max(20f, rect.Width - 28f);
+        float barY = rect.Y + rect.Height - 18f;
+        float barH = 7f;
+        float frac = Math.Clamp(value / MathF.Max(1f, maxValue), 0.04f, 1f);
+
+        Raylib.DrawRectangleRounded(new Rectangle(barX, barY, barW, barH), 0.5f, 6, UiTheme.WithAlpha(theme.PanelBorder, 0.30f));
+        Raylib.DrawRectangleRounded(new Rectangle(barX, barY, barW * frac, barH), 0.5f, 6, accent);
+    }
+
+    private void DrawMiniLegend(float x, float y, string label, string value, Color dotColor, UiTheme theme)
+    {
+        Raylib.DrawCircleV(new Vector2(x + 5f, y + 9f), 4f, dotColor);
+        _fonts.DrawText(label, new Vector2(x + 15f, y + 1f), 12, theme.TextMuted);
+        _fonts.DrawText(value, new Vector2(x + 15f, y + 19f), 17, theme.TextPrimary, bold: true);
+    }
+
+    private void RenderBackdropSpectrumBars(int screenW, int screenH, UiTheme theme)
+    {
+        int bars = _spectrumBars.Length;
+        if (bars <= 0)
+            return;
+
+        float totalW = screenW;
+        float step = totalW / bars;
+        float barW = MathF.Max(4f, step - 6f);
+        float maxBarH = Math.Clamp(screenH * 0.22f, 90f, 230f);
+
+        for (int i = 0; i < bars; i++)
+        {
+            float v = Math.Clamp(_spectrumBars[i], 0f, 1f);
+            float h = 8f + v * maxBarH;
+            float t = (float)i / Math.Max(1, bars - 1);
+            Color col = UiTheme.LerpColor(theme.PrimaryAccent, theme.SecondaryAccent, t);
+            float alpha = theme.IsLightMode ? (0.10f + v * 0.16f) : (0.12f + v * 0.26f);
+
+            int bx = (int)MathF.Round(i * step + 3f);
+            int by = (int)MathF.Round(screenH - h);
+            Raylib.DrawRectangleGradientV(
+                bx,
+                by,
+                Math.Max(2, (int)MathF.Round(barW)),
+                Math.Max(2, (int)MathF.Round(h)),
+                UiTheme.WithAlpha(col, alpha),
+                UiTheme.WithAlpha(col, 0f));
         }
     }
 
@@ -1909,10 +2284,23 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 diffColor,
                 bold: true);
 
+            // Compact mid spec strip (eliminates empty void inside difficulty cards!)
+            string specStrip = _fonts.TruncateWithEllipsis(
+                $"AR {map.Ar:F1}  ·  CS {map.Cs:F1}  ·  OD {map.Od:F1}  ·  {map.Objects.Count} notas",
+                12,
+                rect.Width - 28f);
+            _fonts.DrawText(specStrip, new Vector2(rect.X + 14f, rect.Y + 46f), 12, theme.TextMuted);
+
+            float meterY = rect.Y + 66f;
+            float meterW = rect.Width - 28f;
+            float srFrac = (float)Math.Clamp(map.StarRating / 7.5, 0.08, 1.0);
+            Raylib.DrawRectangleRounded(new Rectangle(rect.X + 14f, meterY, meterW, 4f), 0.5f, 4, UiTheme.WithAlpha(theme.PanelBorder, 0.25f));
+            Raylib.DrawRectangleRounded(new Rectangle(rect.X + 14f, meterY, meterW * srFrac, 4f), 0.5f, 4, UiTheme.WithAlpha(diffColor, 0.85f));
+
             if (bestScore is not null)
             {
                 string gradeStr = bestScore.Grade.ToString();
-                Rectangle gradeBadge = new(rect.X + 14f, rect.Y + rect.Height - 46f, 34f, 30f);
+                Rectangle gradeBadge = new(rect.X + 14f, rect.Y + rect.Height - 44f, 34f, 30f);
                 Raylib.DrawRectangleRounded(gradeBadge, 0.35f, 6, UiTheme.WithAlpha(diffColor, theme.IsLightMode ? 0.16f : 0.24f));
                 Raylib.DrawRectangleRoundedLinesEx(gradeBadge, 0.35f, 6, 1.0f, UiTheme.WithAlpha(diffColor, 0.75f));
                 _fonts.DrawTextCentered(
@@ -1925,28 +2313,23 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 float scoreX = gradeBadge.X + gradeBadge.Width + 10f;
                 _fonts.DrawText(
                     ScreenUiHelper.FormatScore8(bestScore.Score),
-                    new Vector2(scoreX, rect.Y + rect.Height - 48f),
+                    new Vector2(scoreX, rect.Y + rect.Height - 44f),
                     14,
                     theme.TextPrimary,
                     bold: true);
                 _fonts.DrawText(
                     $"{bestScore.Accuracy:F2}% · {bestScore.MaxCombo}x",
-                    new Vector2(scoreX, rect.Y + rect.Height - 28f),
+                    new Vector2(scoreX, rect.Y + rect.Height - 25f),
                     12,
                     theme.TextMuted);
             }
             else
             {
                 _fonts.DrawText(
-                    $"{map.Objects.Count} objetos",
-                    new Vector2(rect.X + 14f, rect.Y + rect.Height - 46f),
-                    13,
-                    theme.TextMuted);
-                _fonts.DrawText(
-                    "Sem recorde local",
-                    new Vector2(rect.X + 14f, rect.Y + rect.Height - 27f),
+                    "Sem recorde local ainda",
+                    new Vector2(rect.X + 14f, rect.Y + rect.Height - 28f),
                     12,
-                    UiTheme.WithAlpha(theme.TextMuted, 0.75f));
+                    UiTheme.WithAlpha(theme.TextMuted, 0.78f));
             }
         }
         else
@@ -1996,10 +2379,23 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         _fonts.DrawText(name, new Vector2(rect.X + 14f, rect.Y + 20f), 15, theme.TextPrimary, bold: true);
         _fonts.DrawTextRight(srText, new Vector2(rect.X + rect.Width - 14f, rect.Y + 20f), 14, diffColor, bold: true);
 
+        // Compact mid spec strip + star-difficulty meter
+        string specStrip = _fonts.TruncateWithEllipsis(
+            $"AR {map.Ar:F1}  ·  CS {map.Cs:F1}  ·  OD {map.Od:F1}  ·  {map.Objects.Count} notas",
+            12,
+            rect.Width - 28f);
+        _fonts.DrawText(specStrip, new Vector2(rect.X + 14f, rect.Y + 46f), 12, theme.TextMuted);
+
+        float meterY = rect.Y + 66f;
+        float meterW = rect.Width - 28f;
+        float srFrac = (float)Math.Clamp(map.StarRating / 7.5, 0.08, 1.0);
+        Raylib.DrawRectangleRounded(new Rectangle(rect.X + 14f, meterY, meterW, 4f), 0.5f, 4, UiTheme.WithAlpha(theme.PanelBorder, 0.25f));
+        Raylib.DrawRectangleRounded(new Rectangle(rect.X + 14f, meterY, meterW * srFrac, 4f), 0.5f, 4, UiTheme.WithAlpha(diffColor, 0.85f));
+
         if (bestScore is not null)
         {
             string gradeStr = bestScore.Grade.ToString();
-            Rectangle gradeBadge = new(rect.X + 14f, rect.Y + rect.Height - 46f, 34f, 30f);
+            Rectangle gradeBadge = new(rect.X + 14f, rect.Y + rect.Height - 44f, 34f, 30f);
             Raylib.DrawRectangleRounded(gradeBadge, 0.35f, 6, UiTheme.WithAlpha(diffColor, theme.IsLightMode ? 0.16f : 0.24f));
             Raylib.DrawRectangleRoundedLinesEx(gradeBadge, 0.35f, 6, 1.0f, UiTheme.WithAlpha(diffColor, 0.75f));
             _fonts.DrawTextCentered(
@@ -2008,54 +2404,31 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 15,
                 theme.IsLightMode ? theme.TextPrimary : diffColor,
                 bold: true);
-            _fonts.DrawText($"{bestScore.Score:N0}", new Vector2(gradeBadge.X + 42f, gradeBadge.Y + 2f), 13, theme.TextPrimary, bold: true);
-            _fonts.DrawText($"{bestScore.Accuracy:F2}%", new Vector2(gradeBadge.X + 42f, gradeBadge.Y + 17f), 12, theme.TextMuted);
+            _fonts.DrawText($"{bestScore.Score:N0}", new Vector2(gradeBadge.X + 42f, gradeBadge.Y + 1f), 13, theme.TextPrimary, bold: true);
+            _fonts.DrawText($"{bestScore.Accuracy:F2}%  ·  {bestScore.MaxCombo}x", new Vector2(gradeBadge.X + 42f, gradeBadge.Y + 17f), 12, theme.TextMuted);
         }
         else
         {
-            string sub = string.IsNullOrWhiteSpace(map.Creator) ? "osu!standard" : $"por {map.Creator}";
-            _fonts.DrawText(_fonts.TruncateWithEllipsis(sub, 12, rect.Width - 28f), new Vector2(rect.X + 14f, rect.Y + rect.Height - 32f), 12, theme.TextMuted);
+            string sub = string.IsNullOrWhiteSpace(map.Creator) ? "osu!standard" : $"Mapeado por {map.Creator}";
+            _fonts.DrawText(_fonts.TruncateWithEllipsis(sub, 12, rect.Width - 28f), new Vector2(rect.X + 14f, rect.Y + rect.Height - 28f), 12, UiTheme.WithAlpha(theme.TextMuted, 0.85f));
         }
 
         return clicked;
     }
 
-    private void DrawStatPill(Rectangle rect, string label, string value, UiTheme theme)
-    {
-        float round = UiPrimitives.ComputeRoundness(rect, 10f);
-        Color fill = theme.IsLightMode
-            ? UiTheme.LerpColor(theme.PanelFill, theme.BackgroundBase, 0.35f)
-            : UiTheme.LerpColor(theme.BackgroundBase, theme.PanelFill, 0.55f);
-        Raylib.DrawRectangleRounded(rect, round, 8, fill);
-        Raylib.DrawRectangleRoundedLinesEx(rect, round, 8, 1.0f, theme.PanelBorder);
-
-        _fonts.DrawTextCentered(
-            label,
-            new Vector2(rect.X + rect.Width * 0.5f, rect.Y + 13f),
-            10,
-            theme.TextMuted,
-            bold: true);
-        _fonts.DrawTextCentered(
-            value,
-            new Vector2(rect.X + rect.Width * 0.5f, rect.Y + 30f),
-            15,
-            theme.TextPrimary,
-            bold: true);
-    }
-
     private float DrawInfoPill(float x, float y, string text, Color accent, UiTheme theme)
     {
         Vector2 size = _fonts.MeasureText(text, 13, bold: true);
-        float w = size.X + 20f;
+        float w = size.X + 22f;
         float h = 28f;
         Rectangle r = new(x, y, w, h);
-        Raylib.DrawRectangleRounded(r, 0.48f, 8, UiTheme.WithAlpha(accent, theme.IsLightMode ? 0.12f : 0.20f));
-        Raylib.DrawRectangleRoundedLinesEx(r, 0.48f, 8, 1.1f, UiTheme.WithAlpha(accent, 0.75f));
+        Raylib.DrawRectangleRounded(r, 0.48f, 8, UiTheme.WithAlpha(accent, theme.IsLightMode ? 0.16f : 0.24f));
+        Raylib.DrawRectangleRoundedLinesEx(r, 0.48f, 8, 1.15f, UiTheme.WithAlpha(accent, 0.78f));
         _fonts.DrawTextCentered(
             text,
             new Vector2(r.X + w * 0.5f, r.Y + h * 0.5f),
             13,
-            theme.IsLightMode ? theme.TextPrimary : accent,
+            theme.IsLightMode ? theme.TextPrimary : Color.White,
             bold: true);
         return w;
     }
@@ -2363,18 +2736,13 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         if (bytes is null || bytes.Length < 8)
             return false;
 
-        string[] extsToTry;
-        if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
-            extsToTry = [".png"];
-        else if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
-            extsToTry = [".jpg"];
-        else if (bytes[0] == 0x42 && bytes[1] == 0x4D)
-            extsToTry = [".bmp"];
-        else
-            extsToTry = [".jpg", ".png", ".bmp"];
+        bool isPng = bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47;
+        bool isBmp = bytes[0] == 0x42 && bytes[1] == 0x4D;
 
-        foreach (string ext in extsToTry)
+        // Native Raylib fast path for PNG & BMP (Raylib-cs on Windows ships without JPG codec compiled in)
+        if (isPng || isBmp)
         {
+            string ext = isPng ? ".png" : ".bmp";
             try
             {
                 Image candidate = Raylib.LoadImageFromMemory(ext, bytes);
@@ -2387,7 +2755,27 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             }
             catch
             {
-                // Try next signature.
+                // Fall through to Windows GDI+ decoder.
+            }
+        }
+
+        // Native Windows GDI+ fallback decodes JPEG (including progressive & ICC-profiled .osz/.mp3 art), GIF, TIFF, PNG, BMP cleanly to BMP
+        byte[]? bmpBytes = WindowsImageDecoder.TryDecodeToBmpBytes(bytes);
+        if (bmpBytes is not null)
+        {
+            try
+            {
+                Image candidate = Raylib.LoadImageFromMemory(".bmp", bmpBytes);
+                if (Raylib.IsImageValid(candidate) && candidate.Width > 0 && candidate.Height > 0)
+                {
+                    image = candidate;
+                    return true;
+                }
+                Raylib.UnloadImage(candidate);
+            }
+            catch
+            {
+                // Ignore decode failure.
             }
         }
 

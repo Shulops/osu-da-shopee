@@ -32,13 +32,13 @@ public static class ThemeCatalog
     private static readonly ThemeDefinition NeonGlass = new(
         Id: VisualThemeId.NeonGlass,
         DisplayName: "Neon Glass",
-        BackgroundBase: new RgbaColor(0x0B, 0x0E, 0x17),
-        PanelFill: new RgbaColor(16, 22, 38, 195),
-        PanelBorder: new RgbaColor(0, 229, 255, 115),
+        BackgroundBase: new RgbaColor(0x07, 0x0A, 0x13),
+        PanelFill: new RgbaColor(12, 16, 29, 214),
+        PanelBorder: new RgbaColor(96, 215, 255, 88),
         PrimaryAccent: new RgbaColor(0x00, 0xE5, 0xFF),
-        SecondaryAccent: new RgbaColor(0xFF, 0x2E, 0x93),
-        TextPrimary: new RgbaColor(244, 248, 255),
-        TextMuted: new RgbaColor(154, 168, 194),
+        SecondaryAccent: new RgbaColor(0xFF, 0x3D, 0x9A),
+        TextPrimary: new RgbaColor(245, 249, 255),
+        TextMuted: new RgbaColor(156, 174, 204),
         ComboColors:
         [
             new RgbaColor(0x00, 0xE5, 0xFF),
@@ -60,13 +60,13 @@ public static class ThemeCatalog
     private static readonly ThemeDefinition FrutigerAero = new(
         Id: VisualThemeId.FrutigerAero,
         DisplayName: "Frutiger Aero",
-        BackgroundBase: new RgbaColor(0x0B, 0x2A, 0x42),
-        PanelFill: new RgbaColor(220, 248, 255, 46),
-        PanelBorder: new RgbaColor(210, 250, 255, 155),
-        PrimaryAccent: new RgbaColor(0x38, 0xBD, 0xF8),
-        SecondaryAccent: new RgbaColor(0x2D, 0xD4, 0xBF),
-        TextPrimary: new RgbaColor(246, 252, 255),
-        TextMuted: new RgbaColor(190, 232, 252),
+        BackgroundBase: new RgbaColor(0x07, 0x22, 0x3A),
+        PanelFill: new RgbaColor(10, 40, 68, 178),
+        PanelBorder: new RgbaColor(145, 232, 255, 155),
+        PrimaryAccent: new RgbaColor(0x38, 0xC8, 0xFF),
+        SecondaryAccent: new RgbaColor(0x2D, 0xE2, 0xC5),
+        TextPrimary: new RgbaColor(248, 253, 255),
+        TextMuted: new RgbaColor(186, 230, 252),
         ComboColors:
         [
             new RgbaColor(0x38, 0xBD, 0xF8),

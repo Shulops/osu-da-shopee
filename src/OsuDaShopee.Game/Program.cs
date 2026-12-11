@@ -100,6 +100,8 @@ internal static class Program
             var input = new InputManager();
             screens = new ScreenManager(themes);
 
+            var importBrowser = new ImportBrowserOverlay(themes, fonts, audio);
+
             SettingsOverlay? settingsOverlay = null;
             settingsOverlay = new SettingsOverlay(
                 settings,
@@ -111,7 +113,19 @@ internal static class Program
                 ApplyFpsCap,
                 () => screens.CloseOverlay(),
                 ApplyDisplayMode,
-                skins);
+                skins,
+                openSkinBrowser: onPicked =>
+                {
+                    importBrowser.Configure(
+                        ImportBrowserFilter.OsuSkins,
+                        "Importar Skin do osu! (.osk ou pasta com skin.ini)",
+                        path =>
+                        {
+                            onPicked(path);
+                        },
+                        () => screens.OpenOverlay(settingsOverlay!));
+                    screens.OpenOverlay(importBrowser);
+                });
 
             songSelect = new SongSelectScreen(
                 store,
@@ -125,7 +139,8 @@ internal static class Program
                 input,
                 screens,
                 () => screens.OpenOverlay(settingsOverlay),
-                skins);
+                skins,
+                importBrowser);
 
             screens.SetScreenImmediate(songSelect);
 
@@ -233,6 +248,7 @@ internal static class Program
             var input = new InputManager();
             screens = new ScreenManager(themes);
 
+            var importBrowser = new ImportBrowserOverlay(themes, fonts, audio);
             var settingsOverlay = new SettingsOverlay(
                 settings,
                 store,
@@ -257,7 +273,8 @@ internal static class Program
                 input,
                 screens,
                 () => screens.OpenOverlay(settingsOverlay),
-                skins);
+                skins,
+                importBrowser);
 
             screens.SetScreenImmediate(songSelect);
 
@@ -280,6 +297,20 @@ internal static class Program
                 screens.CloseOverlay();
                 Console.WriteLine($"Rendered theme cleanly: {themeId}");
             }
+
+            // Exercise built-in in-game ImportBrowserOverlay (zero Alt+Tab file browser)
+            importBrowser.Configure(
+                ImportBrowserFilter.AllSupported,
+                "Smoke Test Import Browser",
+                _ => { },
+                () => screens.CloseOverlay());
+            screens.OpenOverlay(importBrowser);
+            for (int f = 0; f < 4; f++)
+            {
+                StepAndRenderFrame(screens, themes, 1.0 / 60.0);
+            }
+            screens.CloseOverlay();
+            Console.WriteLine("Rendered ImportBrowserOverlay cleanly");
 
             // Transition to GameplayScreen with Demo track and render active objects + sliders
             themes.SetTheme(VisualThemeId.NeonGlass);

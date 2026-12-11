@@ -1245,30 +1245,39 @@ public sealed class GameplayScreen : IGameScreen
             heartCenter + new Vector2(hr * 1.12f, -hr * 0.05f),
             heartColor);
 
-        float hpX = 44f;
-        Raylib.DrawRectangleRounded(new Rectangle(hpX, hpY, hpBarW, hpBarH), 0.5f, 8, hpTrackCol);
+        float hpX = 46f;
+        float sleekHpH = 14f;
+        float sleekHpY = hpY + 2f;
+        Raylib.DrawRectangleRounded(new Rectangle(hpX, sleekHpY, hpBarW, sleekHpH), 0.5f, 8, UiTheme.WithAlpha(hpTrackCol, 0.85f));
         if (hpRatio > 0.01f)
         {
-            float fillW = Math.Max(hpBarH, hpBarW * hpRatio);
-            Raylib.DrawRectangleRounded(new Rectangle(hpX, hpY, fillW, hpBarH), 0.5f, 8, hpFillCol);
-            if (theme.IsGlossyAero)
+            float fillW = Math.Max(sleekHpH, hpBarW * hpRatio);
+            if (!theme.IsLightMode)
             {
                 Raylib.DrawRectangleRounded(
-                    new Rectangle(hpX + 2f, hpY + 2f, Math.Max(4f, fillW - 4f), hpBarH * 0.42f),
+                    new Rectangle(hpX - 2f, sleekHpY - 2f, fillW + 4f, sleekHpH + 4f),
                     0.5f,
-                    6,
-                    new Color(255, 255, 255, 55));
+                    8,
+                    UiTheme.WithAlpha(hpFillCol, lowHp ? 0.34f : 0.22f));
             }
+            Raylib.DrawRectangleRounded(new Rectangle(hpX, sleekHpY, fillW, sleekHpH), 0.5f, 8, hpFillCol);
+            Raylib.DrawRectangleGradientV(
+                (int)MathF.Round(hpX + 4f),
+                (int)MathF.Round(sleekHpY + 1f),
+                Math.Max(1, (int)MathF.Round(fillW - 8f)),
+                Math.Max(1, (int)MathF.Round(sleekHpH * 0.52f)),
+                new Color(255, 255, 255, 72),
+                new Color(255, 255, 255, 0));
         }
         Raylib.DrawRectangleRoundedLinesEx(
-            new Rectangle(hpX, hpY, hpBarW, hpBarH),
+            new Rectangle(hpX, sleekHpY, hpBarW, sleekHpH),
             0.5f,
             8,
-            1.2f,
-            lowHp ? UiTheme.WithAlpha(new Color(244, 63, 94, 255), 0.9f) : theme.PanelBorder);
+            1.15f,
+            lowHp ? UiTheme.WithAlpha(new Color(244, 63, 94, 255), 0.9f) : UiTheme.WithAlpha(theme.PanelBorder, 0.72f));
 
-        // 2. Top-Right: Score, Accuracy & Circular Song Progress Ring
-        float rightMargin = 20f;
+        // 2. Top-Right: Crisp Tabular Score, Accuracy & Circular Song Progress Ring
+        float rightMargin = 24f;
         long scoreRounded = (long)Math.Round(_displayedScore);
         if (scoreRounded != _cachedScore)
         {
@@ -1283,19 +1292,24 @@ public sealed class GameplayScreen : IGameScreen
             _cachedAccStr = $"{_session.Accuracy:F2}%";
         }
 
-        _fonts.DrawTextRight(_cachedScoreStr, new Vector2(screenW - rightMargin, 14f), 32, theme.TextPrimary, bold: true);
+        if (!theme.IsLightMode)
+            _fonts.DrawTextRight(_cachedScoreStr, new Vector2(screenW - rightMargin, 16f), 38, new Color(0, 0, 0, 145), bold: true);
+        _fonts.DrawTextRight(_cachedScoreStr, new Vector2(screenW - rightMargin, 14f), 38, theme.TextPrimary, bold: true);
 
         float ringRadius = 15f;
-        Vector2 ringCenter = new(screenW - rightMargin - ringRadius, 66f);
+        Vector2 ringCenter = new(screenW - rightMargin - ringRadius, 74f);
         float songProgress = (float)ComputeProgress01(tMs);
 
-        Raylib.DrawRing(ringCenter, ringRadius - 3.5f, ringRadius, 0f, 360f, 28, UiTheme.WithAlpha(theme.PanelBorder, 0.5f));
+        Raylib.DrawCircleV(ringCenter, ringRadius + 1f, UiTheme.WithAlpha(theme.PanelFill, 0.55f));
+        Raylib.DrawRing(ringCenter, ringRadius - 3.5f, ringRadius, 0f, 360f, 28, UiTheme.WithAlpha(theme.PanelBorder, 0.55f));
         if (songProgress > 0.005f)
         {
-            Raylib.DrawRing(ringCenter, ringRadius - 3.8f, ringRadius + 0.3f, -90f, -90f + 360f * songProgress, 32, theme.PrimaryAccent);
+            Raylib.DrawRing(ringCenter, ringRadius - 3.8f, ringRadius + 0.4f, -90f, -90f + 360f * songProgress, 32, theme.PrimaryAccent);
         }
 
-        _fonts.DrawTextRight(_cachedAccStr, new Vector2(ringCenter.X - ringRadius - 12f, 52f), 20, theme.PrimaryAccent, bold: true);
+        if (!theme.IsLightMode)
+            _fonts.DrawTextRight(_cachedAccStr, new Vector2(ringCenter.X - ringRadius - 12f, 61f), 22, new Color(0, 0, 0, 140), bold: true);
+        _fonts.DrawTextRight(_cachedAccStr, new Vector2(ringCenter.X - ringRadius - 12f, 59f), 22, theme.PrimaryAccent, bold: true);
 
         int curSec = Math.Max(0, (int)Math.Floor(Math.Max(0.0, tMs) / 1000.0));
         int totSec = Math.Max(1, (int)Math.Ceiling(_mapEndMs / 1000.0));
@@ -1305,18 +1319,20 @@ public sealed class GameplayScreen : IGameScreen
             _cachedTotalSec = totSec;
             _cachedTimeStr = $"{curSec / 60:D2}:{curSec % 60:D2} / {totSec / 60:D2}:{totSec % 60:D2}";
         }
-        _fonts.DrawTextRight(_cachedTimeStr, new Vector2(screenW - rightMargin, 88f), 13, theme.TextMuted);
+        _fonts.DrawTextRight(_cachedTimeStr, new Vector2(screenW - rightMargin, 96f), 13, theme.TextMuted, bold: true);
 
-        // 3. Bottom-Left: Combo Counter + Combo Burst Toast
+        // 3. Bottom-Left: Punchy Combo Counter + Combo Burst Toast
         if (_session.Combo != _cachedCombo)
         {
             _cachedCombo = _session.Combo;
             _cachedComboStr = $"{_cachedCombo}x";
         }
 
-        float popScale = 1f + (_comboPopTimer > 0f ? 0.24f * (_comboPopTimer / 0.22f) : 0f);
-        int comboFontSize = Math.Clamp((int)MathF.Round(42f * popScale), 36, 56);
-        _fonts.DrawText(_cachedComboStr, new Vector2(22f, screenH - 64f), comboFontSize, theme.TextPrimary, bold: true);
+        float popScale = 1f + (_comboPopTimer > 0f ? 0.22f * (_comboPopTimer / 0.22f) : 0f);
+        int comboFontSize = Math.Clamp((int)MathF.Round(48f * popScale), 42, 64);
+        if (!theme.IsLightMode)
+            _fonts.DrawText(_cachedComboStr, new Vector2(26f, screenH - 70f), comboFontSize, new Color(0, 0, 0, 155), bold: true);
+        _fonts.DrawText(_cachedComboStr, new Vector2(26f, screenH - 72f), comboFontSize, theme.TextPrimary, bold: true);
 
         if (_comboBurstTimer > 0f)
         {
@@ -1404,11 +1420,18 @@ public sealed class GameplayScreen : IGameScreen
 
     private void RenderHitErrorBar(UiTheme theme, int screenW, int screenH)
     {
-        float barW = Math.Clamp(screenW * 0.22f, 220f, 300f);
-        float barH = 8f;
+        float barW = Math.Clamp(screenW * 0.22f, 220f, 320f);
+        float barH = 7f;
         float barX = (screenW - barW) * 0.5f;
-        float barY = screenH - 28f;
+        float barY = screenH - 26f;
         float centerX = barX + barW * 0.5f;
+
+        // Subtle glass capsule backdrop behind hit-error bar
+        Raylib.DrawRectangleRounded(
+            new Rectangle(barX - 10f, barY - 12f, barW + 20f, barH + 20f),
+            0.5f,
+            8,
+            UiTheme.WithAlpha(theme.PanelFill, theme.IsLightMode ? 0.55f : 0.45f));
 
         double safeW50 = Math.Max(1.0, _w50);
         float w100Px = barW * (float)Math.Clamp(_w100 / safeW50, 0.0, 1.0);

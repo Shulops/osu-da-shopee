@@ -117,12 +117,14 @@ internal static class ScreenUiHelper
 
         if (theme.IsGlossyAero)
         {
-            Rectangle topGloss = new(rect.X + 2f, rect.Y + 2f, Math.Max(1f, rect.Width - 4f), rect.Height * 0.44f);
-            Raylib.DrawRectangleRounded(
-                topGloss,
-                roundness,
-                10,
-                new Color((byte)255, (byte)255, (byte)255, (byte)(36 * safeAlpha)));
+            float sheenH = MathF.Min(64f, rect.Height * 0.26f);
+            Raylib.DrawRectangleGradientV(
+                (int)MathF.Round(rect.X + 4f),
+                (int)MathF.Round(rect.Y + 2f),
+                Math.Max(1, (int)MathF.Round(rect.Width - 8f)),
+                Math.Max(1, (int)MathF.Round(sheenH)),
+                new Color((byte)195, (byte)245, (byte)255, (byte)(40 * safeAlpha)),
+                new Color((byte)195, (byte)245, (byte)255, (byte)0));
         }
 
         Color border = UiTheme.WithAlpha(borderOverride ?? theme.PanelBorder, safeAlpha);
