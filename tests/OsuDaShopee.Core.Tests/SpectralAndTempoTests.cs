@@ -75,8 +75,24 @@ public class SpectralAndTempoTests
         Assert.True(meanImpulseSnare >= 3.0 * System.Math.Max(meanMidSnare, 1e-6),
             $"Expected impulse SnareFlux ({meanImpulseSnare:F4}) >= 3x mid-interval ({meanMidSnare:F4}).");
 
-        // HarmonicSustain must stay high and smooth between impulses
+        double impulseHighSum = 0.0;
+        double midHighSum = 0.0;
+        for (double tSec = 0.5; tSec <= 5.0; tSec += 0.5)
+        {
+            int impulseFrame = (int)System.Math.Round(tSec * 1000.0 / features.FrameDurationMs);
+            impulseHighSum += MaxAround(features.HighFlux, impulseFrame, windowFrames);
+            int midFrame = (int)System.Math.Round((tSec + 0.25) * 1000.0 / features.FrameDurationMs);
+            midHighSum += MeanAround(features.HighFlux, midFrame, windowFrames);
+        }
+
+        double meanImpulseHigh = impulseHighSum / impulseCount;
+        double meanMidHigh = midHighSum / midCount;
+        Assert.True(meanImpulseHigh >= 3.0 * System.Math.Max(meanMidHigh, 1e-6),
+            $"Expected impulse HighFlux ({meanImpulseHigh:F4}) >= 3x mid-interval ({meanMidHigh:F4}).");
+
+        // HarmonicSustain must stay high and smooth, and HarmonicCentroidHz near 440 Hz between impulses
         var betweenSustain = new List<float>();
+        var betweenCentroids = new List<float>();
         for (double tSec = 0.5; tSec <= 5.0; tSec += 0.5)
         {
             int startF = (int)System.Math.Round((tSec + 0.12) * 1000.0 / features.FrameDurationMs);
@@ -84,6 +100,7 @@ public class SpectralAndTempoTests
             for (int f = System.Math.Max(0, startF); f <= System.Math.Min(features.FrameCount - 1, endF); f++)
             {
                 betweenSustain.Add(features.HarmonicSustain[f]);
+                betweenCentroids.Add(features.HarmonicCentroidHz[f]);
             }
         }
 
@@ -93,6 +110,9 @@ public class SpectralAndTempoTests
         double sustainVariance = betweenSustain.Select(v => (v - sustainMean) * (v - sustainMean)).Average();
         Assert.True(System.Math.Sqrt(sustainVariance) < 0.15,
             $"Expected smooth HarmonicSustain between impulses, got stddev {System.Math.Sqrt(sustainVariance):F4}");
+
+        double centroidMean = betweenCentroids.Average();
+        Assert.InRange(centroidMean, 400.0, 480.0);
     }
 
     [Fact]
@@ -169,6 +189,9 @@ public class SpectralAndTempoTests
         {
             SpectralFeatures features = analyzer.Analyze(clip, SampleRate);
             AssertAllFinite(features);
+            Assert.All(features.HarmonicCentroidHz, c => Assert.Equal(800f, c));
+            Assert.All(features.MacroEnergy2s, e => Assert.Equal(0f, e));
+            Assert.All(features.MacroEnergy8s, e => Assert.Equal(0f, e));
 
             TempoAnalysisResult tempo = detector.Detect(features);
             Assert.NotEmpty(tempo.TimingPoints);
@@ -227,6 +250,51 @@ public class SpectralAndTempoTests
 
         Assert.InRange(features.ChorusPreviewTimeMs, 0.15 * features.DurationMs - 1e-3, 0.75 * features.DurationMs + 1e-3);
         Assert.InRange(features.ChorusPreviewTimeMs, 12000.0, 22500.0);
+
+        int verseStart = (int)System.Math.Round(2000.0 / features.FrameDurationMs);
+        int verseEnd = (int)System.Math.Round(6000.0 / features.FrameDurationMs);
+        int chorusStart = (int)System.Math.Round(15000.0 / features.FrameDurationMs);
+        int chorusEnd = (int)System.Math.Round(20000.0 / features.FrameDurationMs);
+
+        double verseMean2s = SliceMean(features.MacroEnergy2s, verseStart, verseEnd);
+        double chorusMean2s = SliceMean(features.MacroEnergy2s, chorusStart, chorusEnd);
+        double verseMean8s = SliceMean(features.MacroEnergy8s, verseStart, verseEnd);
+        double chorusMean8s = SliceMean(features.MacroEnergy8s, chorusStart, chorusEnd);
+
+        Assert.InRange(chorusMean2s, 0.5, 1.0);
+        Assert.InRange(chorusMean8s, 0.5, 1.0);
+        Assert.True(chorusMean2s >= 2.0 * verseMean2s,
+            $"Expected chorus MacroEnergy2s ({chorusMean2s:F3}) >= 2x verse ({verseMean2s:F3})");
+        Assert.True(chorusMean8s >= 2.0 * verseMean8s,
+            $"Expected chorus MacroEnergy8s ({chorusMean8s:F3}) >= 2x verse ({verseMean8s:F3})");
+    }
+
+    [Fact]
+    public void SpectralAnalyzer_MelodyFlux_DetectsHarmonicPitchShifts()
+    {
+        float[] samples = new float[SampleRate * 6];
+        for (int n = 0; n < samples.Length; n++)
+        {
+            double t = (double)n / SampleRate;
+            float freq = t < 2.0 ? 261.63f : (t < 4.0 ? 523.25f : 880.0f);
+            samples[n] = 0.4f * MathF.Sin(2f * MathF.PI * freq * n / SampleRate);
+        }
+
+        var analyzer = new SpectralAnalyzer();
+        SpectralFeatures features = analyzer.Analyze(samples, SampleRate);
+
+        int shift1Frame = (int)System.Math.Round(2000.0 / features.FrameDurationMs);
+        int shift2Frame = (int)System.Math.Round(4000.0 / features.FrameDurationMs);
+        int steadyFrame = (int)System.Math.Round(1000.0 / features.FrameDurationMs);
+
+        float shift1Peak = MaxAround(features.MelodyFlux, shift1Frame, 4);
+        float shift2Peak = MaxAround(features.MelodyFlux, shift2Frame, 4);
+        double steadyMean = MeanAround(features.MelodyFlux, steadyFrame, 6);
+
+        Assert.True(shift1Peak >= 3.0 * System.Math.Max(steadyMean, 1e-6),
+            $"Expected MelodyFlux spike at 2.0s pitch shift ({shift1Peak:F4}) >= 3x steady ({steadyMean:F4})");
+        Assert.True(shift2Peak >= 3.0 * System.Math.Max(steadyMean, 1e-6),
+            $"Expected MelodyFlux spike at 4.0s pitch shift ({shift2Peak:F4}) >= 3x steady ({steadyMean:F4})");
     }
 
     [Fact]
@@ -337,6 +405,149 @@ public class SpectralAndTempoTests
             $"Expected >= 2 timing points on gradual 118->134 BPM drift, got {result.TimingPoints.Count}");
         Assert.True(result.TimingPoints[^1].Bpm > result.TimingPoints[0].Bpm + 6.0,
             $"Expected rising BPM across timing points, got {result.TimingPoints[0].Bpm:F2} -> {result.TimingPoints[^1].Bpm:F2}");
+    }
+
+    [Fact]
+    public void TempoDetector_ThreeTempoSections_110To140To110_EmitsThreeValidTimingPoints()
+    {
+        float[] samples = new float[SampleRate * 36];
+        AddClickTrack(samples, SampleRate, 150.0, 11800.0, 60000.0 / 110.0, seed: 701);
+        AddClickTrack(samples, SampleRate, 12000.0, 23800.0, 60000.0 / 140.0, seed: 702);
+        AddClickTrack(samples, SampleRate, 24000.0, 35800.0, 60000.0 / 110.0, seed: 703);
+
+        var analyzer = new SpectralAnalyzer();
+        SpectralFeatures features = analyzer.Analyze(samples, SampleRate);
+
+        var detector = new TempoDetector();
+        TempoAnalysisResult result = detector.Detect(features);
+
+        Assert.True(result.TimingPoints.Count >= 3,
+            $"Expected >= 3 timing points for 110->140->110 BPM track, got {result.TimingPoints.Count}");
+        for (int i = 1; i < result.TimingPoints.Count; i++)
+        {
+            Assert.True(result.TimingPoints[i].StartTimeMs > result.TimingPoints[i - 1].StartTimeMs);
+        }
+
+        Assert.InRange(result.TimingPoints[0].Bpm, 108.0, 112.0);
+        Assert.Contains(result.TimingPoints, tp => tp.Bpm >= 138.0 && tp.Bpm <= 142.0);
+        Assert.InRange(result.TimingPoints[^1].Bpm, 108.0, 112.0);
+    }
+
+    [Fact]
+    public void TempoDetector_Compact24sMultiShift_DoesNotThrowArgumentExceptionFromClamp()
+    {
+        // Tight multi-shift geometry where split 1 around 12.5s and tail window [15s, 24s]
+        // previously caused segStart + 6000 > durationMs - 6000 in Math.Clamp.
+        float[] samples = new float[SampleRate * 24];
+        AddClickTrack(samples, SampleRate, 120.0, 12300.0, 60000.0 / 110.0, seed: 801);
+        AddClickTrack(samples, SampleRate, 12500.0, 17800.0, 60000.0 / 150.0, seed: 802);
+        AddClickTrack(samples, SampleRate, 18000.0, 23800.0, 60000.0 / 110.0, seed: 803);
+
+        var analyzer = new SpectralAnalyzer();
+        SpectralFeatures features = analyzer.Analyze(samples, SampleRate);
+
+        var detector = new TempoDetector();
+        TempoAnalysisResult result = detector.Detect(features);
+
+        Assert.NotEmpty(result.TimingPoints);
+        for (int i = 1; i < result.TimingPoints.Count; i++)
+        {
+            Assert.True(result.TimingPoints[i].StartTimeMs > result.TimingPoints[i - 1].StartTimeMs);
+        }
+        Assert.All(result.TimingPoints, tp => Assert.InRange(tp.Bpm, 70.0, 200.0));
+    }
+
+    [Fact]
+    public void TempoDetector_ThirtyTwoSecondFourShiftGeometry_DoesNotThrowArgumentExceptionFromClamp()
+    {
+        // Split 1 near 9s, split 2 near 21s (> 32 - 2*6 = 20s), followed by a tail shift on [25s, 32s].
+        float[] samples = new float[SampleRate * 32];
+        AddClickTrack(samples, SampleRate, 100.0, 8800.0, 60000.0 / 110.0, seed: 811);
+        AddClickTrack(samples, SampleRate, 9000.0, 20800.0, 60000.0 / 145.0, seed: 812);
+        AddClickTrack(samples, SampleRate, 21000.0, 26300.0, 60000.0 / 110.0, seed: 813);
+        AddClickTrack(samples, SampleRate, 26500.0, 31800.0, 60000.0 / 155.0, seed: 814);
+
+        var analyzer = new SpectralAnalyzer();
+        SpectralFeatures features = analyzer.Analyze(samples, SampleRate);
+
+        var detector = new TempoDetector();
+        TempoAnalysisResult result = detector.Detect(features);
+
+        Assert.NotEmpty(result.TimingPoints);
+        for (int i = 1; i < result.TimingPoints.Count; i++)
+        {
+            Assert.True(result.TimingPoints[i].StartTimeMs > result.TimingPoints[i - 1].StartTimeMs);
+        }
+        Assert.All(result.TimingPoints, tp => Assert.InRange(tp.Bpm, 70.0, 200.0));
+    }
+
+    [Fact]
+    public void TempoDetector_SilentIntroBefore110To150Shift_DoesNotEmitPhantomIntroTransition()
+    {
+        // 10s silent intro -> 10s @ 110 BPM -> 16s @ 150 BPM (so globalBpm ~ 150 BPM)
+        float[] samples = new float[SampleRate * 36];
+        AddClickTrack(samples, SampleRate, 10100.0, 19800.0, 60000.0 / 110.0, seed: 901);
+        AddClickTrack(samples, SampleRate, 20000.0, 35800.0, 60000.0 / 150.0, seed: 902);
+
+        var analyzer = new SpectralAnalyzer();
+        SpectralFeatures features = analyzer.Analyze(samples, SampleRate);
+
+        var detector = new TempoDetector();
+        TempoAnalysisResult result = detector.Detect(features);
+
+        Assert.True(result.TimingPoints.Count >= 2,
+            $"Expected >= 2 timing points, got {result.TimingPoints.Count}");
+        Assert.InRange(result.TimingPoints[0].Bpm, 108.0, 112.0);
+        Assert.InRange(result.TimingPoints[^1].Bpm, 148.0, 152.0);
+        Assert.DoesNotContain(result.TimingPoints, tp => tp.StartTimeMs < 10000.0 && tp.Bpm > 130.0);
+    }
+
+    [Fact]
+    public void TempoDetector_SilentIntroBeforeGradualDrift_DoesNotEmitPhantomIntroSegment()
+    {
+        // 10s silent intro -> 26s gradual drift 118 -> 134 BPM (globalBpm ~ 126)
+        float[] samples = new float[SampleRate * 36];
+        var rng = new Random(909);
+        int clickLen = (int)(0.008 * SampleRate);
+
+        double tMs = 10100.0;
+        while (tMs < 35800.0)
+        {
+            double frac = System.Math.Clamp((tMs - 10000.0) / 26000.0, 0.0, 1.0);
+            double localBpm = 118.0 + frac * (134.0 - 118.0);
+            int startSample = (int)System.Math.Round(tMs * SampleRate / 1000.0);
+            for (int i = 0; i < clickLen && startSample + i < samples.Length; i++)
+            {
+                float env = MathF.Exp(-i / (0.002f * SampleRate));
+                float punch = MathF.Sin(2f * MathF.PI * 85f * i / SampleRate);
+                float snap = (float)(rng.NextDouble() * 2.0 - 1.0);
+                samples[startSample + i] += 0.85f * env * (0.6f * punch + 0.4f * snap);
+            }
+            tMs += 60000.0 / localBpm;
+        }
+
+        var analyzer = new SpectralAnalyzer();
+        SpectralFeatures features = analyzer.Analyze(samples, SampleRate);
+
+        var detector = new TempoDetector();
+        TempoAnalysisResult result = detector.Detect(features);
+
+        Assert.True(result.TimingPoints.Count >= 2);
+        Assert.InRange(result.TimingPoints[0].Bpm, 116.0, 122.0);
+        Assert.True(result.TimingPoints[^1].Bpm > result.TimingPoints[0].Bpm + 4.0,
+            $"Expected rising BPM after silent intro, got {result.TimingPoints[0].Bpm:F2} -> {result.TimingPoints[^1].Bpm:F2}");
+    }
+
+    private static double SliceMean(float[] values, int start, int end)
+    {
+        int s = System.Math.Clamp(start, 0, values.Length - 1);
+        int e = System.Math.Clamp(end, s, values.Length - 1);
+        double sum = 0.0;
+        for (int i = s; i <= e; i++)
+        {
+            sum += values[i];
+        }
+        return sum / (e - s + 1);
     }
 
     private static void AddClickTrack(float[] samples, int sampleRate, double startMs, double endMs, double periodMs, int seed)

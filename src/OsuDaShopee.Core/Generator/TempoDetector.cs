@@ -480,6 +480,7 @@ public sealed class TempoDetector
         }
 
         double lastActiveBpm = fallbackBpm;
+        double? firstActiveBpm = null;
         for (double startMs = 0.0; startMs < durationMs - MinSegmentDurationMs + 1.0; startMs += WindowHopMs)
         {
             double endMs = System.Math.Min(durationMs, startMs + WindowDurationMs);
@@ -503,12 +504,23 @@ public sealed class TempoDetector
                 : lastActiveBpm;
 
             if (active)
+            {
                 lastActiveBpm = bpm;
+                firstActiveBpm ??= bpm;
+            }
 
             windows.Add(new TempoWindow(startMs, endMs, 0.5 * (startMs + endMs), bpm, active));
 
             if (endMs >= durationMs)
                 break;
+        }
+
+        if (firstActiveBpm.HasValue)
+        {
+            for (int i = 0; i < windows.Count && !windows[i].IsActive; i++)
+            {
+                windows[i] = windows[i] with { Bpm = firstActiveBpm.Value };
+            }
         }
 
         return windows;
@@ -522,14 +534,19 @@ public sealed class TempoDetector
         double frameDurationMs,
         double durationMs)
     {
-        if (windows.Count < 3)
-            return new List<TempoSegment> { new(0.0, durationMs, windows.Count > 0 ? windows[0].Bpm : FallbackBpm) };
+        int firstActiveIdx = windows.FindIndex(w => w.IsActive);
+        if (firstActiveIdx < 0)
+            return new List<TempoSegment> { new(0.0, durationMs, FallbackBpm) };
 
-        var changeWindows = new List<(int PrevIdx, int NextIdx, double PrevBpm, double NextBpm)>();
-        double currentAnchorBpm = windows[0].Bpm;
-        int currentStartWindow = 0;
+        double initialBpm = windows[firstActiveIdx].Bpm;
+        if (windows.Count - firstActiveIdx < 3)
+            return new List<TempoSegment> { new(0.0, durationMs, initialBpm) };
 
-        for (int i = 1; i < windows.Count; i++)
+        var changeWindows = new List<(int PrevIdx, int NextIdx, double NextBpm)>();
+        double currentAnchorBpm = initialBpm;
+        int currentStartWindow = firstActiveIdx;
+
+        for (int i = firstActiveIdx + 1; i < windows.Count; i++)
         {
             if (!windows[i].IsActive)
                 continue;
@@ -581,32 +598,48 @@ public sealed class TempoDetector
                 ? i + 1
                 : i;
 
-            changeWindows.Add((prevCleanIdx, nextCleanIdx, currentAnchorBpm, windows[nextCleanIdx].Bpm));
+            changeWindows.Add((prevCleanIdx, nextCleanIdx, windows[nextCleanIdx].Bpm));
             currentAnchorBpm = windows[nextCleanIdx].Bpm;
             currentStartWindow = nextCleanIdx;
             i = nextCleanIdx;
         }
 
-        if (changeWindows.Count == 0)
-            return new List<TempoSegment> { new(0.0, durationMs, windows[0].Bpm) };
-
-        var segments = new List<TempoSegment>();
-        double segStart = 0.0;
-
-        foreach (var ch in changeWindows)
+        // Reserve at least MinSegmentDurationMs for each resulting segment so splits remain strictly feasible
+        while (changeWindows.Count > 0 && (changeWindows.Count + 1) * MinSegmentDurationMs > durationMs)
         {
-            double searchStartMs = System.Math.Max(segStart + MinSegmentDurationMs, windows[ch.PrevIdx].StartMs);
-            double searchEndMs = System.Math.Min(durationMs - MinSegmentDurationMs, windows[ch.NextIdx].EndMs);
-            double splitMs = searchEndMs > searchStartMs
-                ? FindSharpChangePointMs(smoothNovelty, frameCount, frameDurationMs, searchStartMs, searchEndMs, ch.PrevBpm, ch.NextBpm)
-                : 0.5 * (windows[ch.PrevIdx].CenterMs + windows[ch.NextIdx].CenterMs);
-
-            splitMs = System.Math.Clamp(splitMs, segStart + MinSegmentDurationMs, durationMs - MinSegmentDurationMs);
-            segments.Add(new TempoSegment(segStart, splitMs, ch.PrevBpm));
-            segStart = splitMs;
+            changeWindows.RemoveAt(changeWindows.Count - 1);
         }
 
-        segments.Add(new TempoSegment(segStart, durationMs, changeWindows[^1].NextBpm));
+        if (changeWindows.Count == 0)
+            return new List<TempoSegment> { new(0.0, durationMs, initialBpm) };
+
+        var segments = new List<TempoSegment>(changeWindows.Count + 1);
+        double segStart = 0.0;
+        double currentSegBpm = initialBpm;
+
+        for (int idx = 0; idx < changeWindows.Count; idx++)
+        {
+            var ch = changeWindows[idx];
+            int remainingAfterSplit = changeWindows.Count - idx;
+            double minAllowedSplitMs = segStart + MinSegmentDurationMs;
+            double maxAllowedSplitMs = durationMs - remainingAfterSplit * MinSegmentDurationMs;
+
+            if (minAllowedSplitMs > maxAllowedSplitMs)
+                break;
+
+            double searchStartMs = System.Math.Max(minAllowedSplitMs, windows[ch.PrevIdx].StartMs);
+            double searchEndMs = System.Math.Min(maxAllowedSplitMs, windows[ch.NextIdx].EndMs);
+            double splitMs = searchEndMs > searchStartMs
+                ? FindSharpChangePointMs(smoothNovelty, frameCount, frameDurationMs, searchStartMs, searchEndMs, currentSegBpm, ch.NextBpm)
+                : 0.5 * (windows[ch.PrevIdx].CenterMs + windows[ch.NextIdx].CenterMs);
+
+            splitMs = System.Math.Clamp(splitMs, minAllowedSplitMs, maxAllowedSplitMs);
+            segments.Add(new TempoSegment(segStart, splitMs, currentSegBpm));
+            segStart = splitMs;
+            currentSegBpm = ch.NextBpm;
+        }
+
+        segments.Add(new TempoSegment(segStart, durationMs, currentSegBpm));
         return segments;
     }
 
@@ -701,15 +734,19 @@ public sealed class TempoDetector
 
     private static List<TempoSegment> BuildDriftSegments(List<TempoWindow> windows, double durationMs, double fallbackBpm)
     {
-        if (windows.Count < 2)
-            return new List<TempoSegment> { new(0.0, durationMs, fallbackBpm) };
+        int firstActiveIdx = windows.FindIndex(w => w.IsActive);
+        if (firstActiveIdx < 0 || windows.Count - firstActiveIdx < 2)
+            return new List<TempoSegment> { new(0.0, durationMs, firstActiveIdx >= 0 ? windows[firstActiveIdx].Bpm : fallbackBpm) };
 
         var segments = new List<TempoSegment>();
         double segStart = 0.0;
-        double anchorBpm = windows[0].Bpm;
+        double anchorBpm = windows[firstActiveIdx].Bpm;
 
-        for (int i = 1; i < windows.Count; i++)
+        for (int i = firstActiveIdx + 1; i < windows.Count; i++)
         {
+            if (!windows[i].IsActive)
+                continue;
+
             double relDiff = System.Math.Abs(windows[i].Bpm - anchorBpm) / System.Math.Min(windows[i].Bpm, anchorBpm);
             if (relDiff > 0.015 && windows[i].CenterMs - segStart >= MinSegmentDurationMs && durationMs - windows[i].CenterMs >= MinSegmentDurationMs)
             {
