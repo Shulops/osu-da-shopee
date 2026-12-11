@@ -1,0 +1,18 @@
+# Build outputs
+bin/
+obj/
+out/
+
+# IDE / user files
+.vs/
+*.user
+*.suo
+*.cache
+
+# Runtime app data & imported songs
+Library/
+settings.json
+
+# Superpowers scratch & worktrees
+.superpowers/
+.worktrees/
