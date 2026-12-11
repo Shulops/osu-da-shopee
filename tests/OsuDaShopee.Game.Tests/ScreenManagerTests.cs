@@ -1,3 +1,4 @@
+using System.Numerics;
 using OsuDaShopee.Core.Settings;
 using OsuDaShopee.Game.Rendering;
 using OsuDaShopee.Game.Screens;
@@ -105,6 +106,24 @@ public class ScreenManagerTests
         Assert.Equal("00:00", ScreenUiHelper.FormatClockMmSs(double.NaN));
         Assert.Equal("00:20", ScreenUiHelper.FormatClockMmSs(20_625));
         Assert.Equal("02:05", ScreenUiHelper.FormatClockMmSs(125_400));
+    }
+
+    [Fact]
+    public void ScreenUiHelper_TrackMouseMovement_IgnoresStationaryAndInitializesCleanly()
+    {
+        Vector2 lastPos = Vector2.Zero;
+        bool hasLast = false;
+
+        // First call initializes anchor and reports false so stationary hover does not steal keyboard focus
+        Assert.False(ScreenUiHelper.TrackMouseMovement(new Vector2(500f, 300f), ref lastPos, ref hasLast));
+        Assert.True(hasLast);
+
+        // Sub-pixel / stationary poll remains false
+        Assert.False(ScreenUiHelper.TrackMouseMovement(new Vector2(500.5f, 300.5f), ref lastPos, ref hasLast));
+
+        // Actual movement (> 1px squared) returns true and updates lastPos
+        Assert.True(ScreenUiHelper.TrackMouseMovement(new Vector2(510f, 300f), ref lastPos, ref hasLast));
+        Assert.Equal(new Vector2(510f, 300f), lastPos);
     }
 
     private sealed class StubScreen(string name, List<string> log) : IGameScreen

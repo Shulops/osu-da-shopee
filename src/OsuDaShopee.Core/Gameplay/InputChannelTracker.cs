@@ -35,6 +35,12 @@ public sealed class InputChannelTracker
         Array.Clear(_totalPresses);
     }
 
+    public void ResetHeldStates()
+    {
+        Array.Clear(_isDown);
+        Array.Clear(_justPressed);
+    }
+
     public void ResetPressCounts()
     {
         Array.Clear(_totalPresses);

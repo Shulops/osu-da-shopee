@@ -20,12 +20,13 @@ public sealed class InputManager
 
     public Vector2 VirtualCursorScreenPos { get; private set; }
     public bool IsInGameplayMode { get; private set; }
+    internal InputChannelTracker Tracker => _tracker;
 
-    public void EnterGameplay(UserSettings settings, Vector2 currentScreenPos)
+    public void EnterGameplay(UserSettings settings, Vector2 currentScreenPos, bool resetPressCounts = true)
     {
         ArgumentNullException.ThrowIfNull(settings);
 
-        _tracker.ResetPressCounts();
+        PrepareTrackerForGameplay(resetPressCounts);
         VirtualCursorScreenPos = SanitizeScreenPos(currentScreenPos);
         IsInGameplayMode = true;
         _activeRawInput = settings.RawInputEnabled;
@@ -41,6 +42,14 @@ public sealed class InputManager
             Raylib.HideCursor();
             _justEnteredRawMode = false;
         }
+    }
+
+    internal void PrepareTrackerForGameplay(bool resetPressCounts)
+    {
+        if (resetPressCounts)
+            _tracker.Reset();
+        else
+            _tracker.ResetHeldStates();
     }
 
     public void ExitGameplay()

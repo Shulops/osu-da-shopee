@@ -114,6 +114,39 @@ public class InputAndThemeTests
     }
 
     [Fact]
+    public void InputChannelTracker_ResetHeldStates_PreservesPressCountsAcrossPauseResume()
+    {
+        var tracker = new InputChannelTracker();
+        var cursor = new Vector2(200f, 150f);
+
+        // Accumulate presses while holding Key1 and MouseLeft
+        tracker.Update(cursor, key1Down: true, key2Down: false, mouseLeftDown: true, mouseRightDown: false, disableMouseButtonsInGameplay: false);
+        tracker.Update(cursor, key1Down: true, key2Down: true, mouseLeftDown: true, mouseRightDown: false, disableMouseButtonsInGameplay: false);
+
+        Assert.Equal(1, tracker.GetChannel(InputChannelId.Key1).TotalPresses);
+        Assert.Equal(1, tracker.GetChannel(InputChannelId.Key2).TotalPresses);
+        Assert.Equal(1, tracker.GetChannel(InputChannelId.MouseLeft).TotalPresses);
+        Assert.True(tracker.GetChannel(InputChannelId.Key1).IsDown);
+        Assert.True(tracker.GetChannel(InputChannelId.Key2).JustPressed);
+
+        // Simulate Pause -> Resume: clear held/edge flags without wiping TotalPresses
+        tracker.ResetHeldStates();
+
+        Assert.False(tracker.GetChannel(InputChannelId.Key1).IsDown);
+        Assert.False(tracker.GetChannel(InputChannelId.Key2).IsDown);
+        Assert.False(tracker.GetChannel(InputChannelId.Key2).JustPressed);
+        Assert.False(tracker.GetChannel(InputChannelId.MouseLeft).IsDown);
+        Assert.Equal(1, tracker.GetChannel(InputChannelId.Key1).TotalPresses);
+        Assert.Equal(1, tracker.GetChannel(InputChannelId.Key2).TotalPresses);
+        Assert.Equal(1, tracker.GetChannel(InputChannelId.MouseLeft).TotalPresses);
+
+        // Next Key1 press increments from preserved count 1 -> 2 cleanly
+        GameplayInputState resumed = tracker.Update(cursor, key1Down: true, key2Down: false, mouseLeftDown: false, mouseRightDown: false, disableMouseButtonsInGameplay: false);
+        Assert.Equal(1, resumed.PressEventsThisFrame);
+        Assert.Equal(2, tracker.GetChannel(InputChannelId.Key1).TotalPresses);
+    }
+
+    [Fact]
     public void ThemeCatalog_AllFourThemesDefined_WithDistinctPalettesAndFlags()
     {
         IReadOnlyList<ThemeDefinition> all = ThemeCatalog.All;

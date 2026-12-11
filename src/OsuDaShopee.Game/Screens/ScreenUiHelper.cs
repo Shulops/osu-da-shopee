@@ -129,6 +129,24 @@ internal static class ScreenUiHelper
         Raylib.DrawRectangleRoundedLinesEx(rect, roundness, 12, 1.5f, border);
     }
 
+    public static bool TrackMouseMovement(Vector2 mousePos, ref Vector2 lastMousePos, ref bool hasLastMousePos)
+    {
+        if (!hasLastMousePos)
+        {
+            lastMousePos = mousePos;
+            hasLastMousePos = true;
+            return false;
+        }
+
+        if (Vector2.DistanceSquared(mousePos, lastMousePos) > 1f)
+        {
+            lastMousePos = mousePos;
+            return true;
+        }
+
+        return false;
+    }
+
     public static bool UpdateButtonInput(
         Rectangle rect,
         Vector2 mousePos,

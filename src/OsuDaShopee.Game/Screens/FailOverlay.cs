@@ -23,6 +23,9 @@ public sealed class FailOverlay
     private readonly AudioEngine _audio;
 
     private readonly bool[] _hovered = new bool[2];
+    private Vector2 _lastMousePos;
+    private bool _hasLastMousePos;
+    private bool _keyboardNavActive;
     private int _selectedIndex;
     private double _openAnimSec;
     private string _songTitle = string.Empty;
@@ -51,6 +54,8 @@ public sealed class FailOverlay
         _accuracy = double.IsFinite(accuracy) ? Math.Clamp(accuracy, 0.0, 100.0) : 0.0;
         _openAnimSec = 0.0;
         _selectedIndex = 0;
+        _keyboardNavActive = false;
+        _hasLastMousePos = false;
         Array.Clear(_hovered);
     }
 
@@ -69,6 +74,7 @@ public sealed class FailOverlay
             Raylib.IsKeyPressed(KeyboardKey.W) || Raylib.IsKeyPressed(KeyboardKey.S))
         {
             _selectedIndex = 1 - _selectedIndex;
+            _keyboardNavActive = true;
             _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHover);
         }
 
@@ -82,16 +88,21 @@ public sealed class FailOverlay
         int screenH = Math.Max(1, Raylib.GetScreenHeight());
         ComputeLayout(screenW, screenH, out _, out Rectangle b0, out Rectangle b1);
         Vector2 mouse = Raylib.GetMousePosition();
+        bool mouseMoved = ScreenUiHelper.TrackMouseMovement(mouse, ref _lastMousePos, ref _hasLastMousePos);
 
         if (ScreenUiHelper.UpdateButtonInput(b0, mouse, _audio, ref _hovered[0]))
             return FailAction.Retry;
         if (ScreenUiHelper.UpdateButtonInput(b1, mouse, _audio, ref _hovered[1]))
             return FailAction.Quit;
 
-        if (_hovered[0])
-            _selectedIndex = 0;
-        else if (_hovered[1])
-            _selectedIndex = 1;
+        if (mouseMoved)
+        {
+            _keyboardNavActive = false;
+            if (_hovered[0])
+                _selectedIndex = 0;
+            else if (_hovered[1])
+                _selectedIndex = 1;
+        }
 
         return FailAction.None;
     }
@@ -179,10 +190,10 @@ public sealed class FailOverlay
             "Tentar Novamente",
             _fonts,
             theme,
-            _hovered[0],
+            !_keyboardNavActive && _hovered[0],
             isPrimary: false,
             isDanger: true,
-            _selectedIndex == 0,
+            _keyboardNavActive && _selectedIndex == 0,
             eased);
 
         ScreenUiHelper.DrawButtonVisual(
@@ -190,10 +201,10 @@ public sealed class FailOverlay
             "Voltar às Músicas",
             _fonts,
             theme,
-            _hovered[1],
+            !_keyboardNavActive && _hovered[1],
             isPrimary: false,
             isDanger: false,
-            _selectedIndex == 1,
+            _keyboardNavActive && _selectedIndex == 1,
             eased);
     }
 

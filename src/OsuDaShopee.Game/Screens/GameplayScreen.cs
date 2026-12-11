@@ -36,7 +36,7 @@ public sealed class GameplayScreen : IGameScreen
     private const int PopupPoolSize = 32;
     private const int ErrorTickPoolSize = 48;
     private const float ErrorTickLifetimeSec = 3.5f;
-    private const float FollowExpandTarget = 2.20f;
+    private const float FollowExpandTarget = 2.40f;
 
     private static readonly string[] PreCachedComboNumbers = BuildComboNumberCache(128);
     private static readonly Vector2 SpinnerCenter = new(256f, 192f);
@@ -426,7 +426,7 @@ public sealed class GameplayScreen : IGameScreen
     private void BeginResumeFromPause()
     {
         _isPaused = false;
-        _input.EnterGameplay(_settings, Raylib.GetMousePosition());
+        _input.EnterGameplay(_settings, Raylib.GetMousePosition(), resetPressCounts: false);
         double maxRewind = Math.Max(0.0, _pauseTimeMs - LeadInStartMs);
         double rewindMs = Math.Min(1000.0, maxRewind);
         _resumeBannerUntilMs = _pauseTimeMs;
@@ -1079,8 +1079,7 @@ public sealed class GameplayScreen : IGameScreen
 
     private void RenderHud(double tMs, UiTheme theme, int screenW, int screenH)
     {
-        // 1. Top-Left: Smooth HP Bar
-        float hpX = 20f;
+        // 1. Top-Left: Pulsing Heart/Pulse Icon + Smooth HP Bar
         float hpY = 18f;
         float hpBarW = Math.Clamp(screenW * 0.24f, 210f, 320f);
         float hpBarH = 18f;
@@ -1093,6 +1092,30 @@ public sealed class GameplayScreen : IGameScreen
             ? UiTheme.LerpColor(new Color(244, 63, 94, 255), new Color(251, 113, 133, 255), warnPulse)
             : UiTheme.LerpColor(theme.SecondaryAccent, theme.PrimaryAccent, hpRatio);
 
+        // Pulsing heart + pulse ring beside HP bar
+        Vector2 heartCenter = new(27f, hpY + hpBarH * 0.5f);
+        float beatFreq = lowHp ? 11.5f : 5.2f;
+        float beatWave = MathF.Max(0f, MathF.Sin((float)_bgTimeSec * beatFreq));
+        float beatPop = beatWave * beatWave;
+        float heartScale = 1f + beatPop * (lowHp ? 0.24f : 0.11f);
+        float hr = 5.0f * heartScale;
+        Color heartColor = lowHp
+            ? hpFillCol
+            : UiTheme.LerpColor(theme.PrimaryAccent, theme.SecondaryAccent, 0.35f);
+
+        if (!theme.IsLightMode)
+            Raylib.DrawCircleV(heartCenter, hr * (1.85f + 0.35f * beatPop), UiTheme.WithAlpha(heartColor, 0.18f + 0.14f * beatPop));
+
+        Raylib.DrawCircleV(heartCenter + new Vector2(-hr * 0.54f, -hr * 0.25f), hr * 0.62f, heartColor);
+        Raylib.DrawCircleV(heartCenter + new Vector2(hr * 0.54f, -hr * 0.25f), hr * 0.62f, heartColor);
+        // Visual CCW winding for Raylib 2D screen space (+Y down)
+        Raylib.DrawTriangle(
+            heartCenter + new Vector2(-hr * 1.12f, -hr * 0.05f),
+            heartCenter + new Vector2(0f, hr * 1.12f),
+            heartCenter + new Vector2(hr * 1.12f, -hr * 0.05f),
+            heartColor);
+
+        float hpX = 44f;
         Raylib.DrawRectangleRounded(new Rectangle(hpX, hpY, hpBarW, hpBarH), 0.5f, 8, hpTrackCol);
         if (hpRatio > 0.01f)
         {
@@ -1289,12 +1312,12 @@ public sealed class GameplayScreen : IGameScreen
                 UiTheme.WithAlpha(theme.TextPrimary, life01 * 0.85f));
         }
 
-        // Moving average caret
+        // Moving average caret (visual CCW winding in screen space)
         float avgNorm = (float)Math.Clamp(_smoothedErrorMeanMs / safeW50, -1.0, 1.0);
         float avgX = centerX + avgNorm * (barW * 0.5f);
         Raylib.DrawTriangle(
-            new Vector2(avgX, barY - 2f),
             new Vector2(avgX - 4.5f, barY - 9f),
+            new Vector2(avgX, barY - 2f),
             new Vector2(avgX + 4.5f, barY - 9f),
             theme.SecondaryAccent);
     }

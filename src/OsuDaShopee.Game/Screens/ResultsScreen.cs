@@ -482,8 +482,8 @@ public sealed class ResultsScreen : IGameScreen
             float meanNorm = (float)Math.Clamp((_meanErrorMs + _w50) / (2.0 * safeW50), 0.0, 1.0);
             float meanX = plotX + meanNorm * plotW;
             Raylib.DrawTriangle(
-                new Vector2(meanX, plotY + 2f),
                 new Vector2(meanX - 5f, plotY - 6f),
+                new Vector2(meanX, plotY + 2f),
                 new Vector2(meanX + 5f, plotY - 6f),
                 UiTheme.WithAlpha(theme.TextPrimary, alpha));
         }

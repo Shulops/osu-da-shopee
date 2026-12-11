@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Numerics;
 using System.Text.RegularExpressions;
+using OsuDaShopee.Core.Gameplay;
 using OsuDaShopee.Core.Settings;
 using OsuDaShopee.Game.Platform;
 using OsuDaShopee.Game.Rendering;
@@ -185,5 +186,29 @@ public class PlatformAndThemeTests
         Assert.True(edge);
         Assert.True(edgeW >= 4);
         Assert.True(edgeX >= 0 && edgeX + edgeW <= 1920);
+    }
+
+    [Fact]
+    public void InputManager_PrepareTrackerForGameplay_PreservesCountsOnResumeAndClearsOnStart()
+    {
+        var input = new InputManager();
+        var pos = new Vector2(256f, 192f);
+
+        input.Tracker.Update(pos, key1Down: true, key2Down: false, mouseLeftDown: true, mouseRightDown: false, disableMouseButtonsInGameplay: false);
+        Assert.Equal(1, input.GetChannel(InputChannelId.Key1).TotalPresses);
+        Assert.Equal(1, input.GetChannel(InputChannelId.MouseLeft).TotalPresses);
+        Assert.True(input.GetChannel(InputChannelId.Key1).IsDown);
+
+        // Resume path (resetPressCounts: false): clears held state, keeps press counts
+        input.PrepareTrackerForGameplay(resetPressCounts: false);
+        Assert.False(input.GetChannel(InputChannelId.Key1).IsDown);
+        Assert.False(input.GetChannel(InputChannelId.MouseLeft).IsDown);
+        Assert.Equal(1, input.GetChannel(InputChannelId.Key1).TotalPresses);
+        Assert.Equal(1, input.GetChannel(InputChannelId.MouseLeft).TotalPresses);
+
+        // Start / Retry path (resetPressCounts: true): resets everything to zero
+        input.PrepareTrackerForGameplay(resetPressCounts: true);
+        Assert.Equal(0, input.GetChannel(InputChannelId.Key1).TotalPresses);
+        Assert.Equal(0, input.GetChannel(InputChannelId.MouseLeft).TotalPresses);
     }
 }

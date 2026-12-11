@@ -27,6 +27,9 @@ public sealed class PauseOverlay
     private readonly UserSettings _settings;
 
     private readonly bool[] _hovered = new bool[4];
+    private Vector2 _lastMousePos;
+    private bool _hasLastMousePos;
+    private bool _keyboardNavActive;
     private int _selectedIndex;
     private double _openAnimSec;
     private string _songTitle = string.Empty;
@@ -53,6 +56,8 @@ public sealed class PauseOverlay
         _progress01 = Math.Clamp(double.IsFinite(progress01) ? progress01 : 0.0, 0.0, 1.0);
         _openAnimSec = 0.0;
         _selectedIndex = 0;
+        _keyboardNavActive = false;
+        _hasLastMousePos = false;
         Array.Clear(_hovered);
     }
 
@@ -71,11 +76,13 @@ public sealed class PauseOverlay
         if (Raylib.IsKeyPressed(KeyboardKey.Down) || Raylib.IsKeyPressed(KeyboardKey.S))
         {
             _selectedIndex = (_selectedIndex + 1) % 4;
+            _keyboardNavActive = true;
             _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHover);
         }
         else if (Raylib.IsKeyPressed(KeyboardKey.Up) || Raylib.IsKeyPressed(KeyboardKey.W))
         {
             _selectedIndex = (_selectedIndex + 3) % 4;
+            _keyboardNavActive = true;
             _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHover);
         }
 
@@ -89,6 +96,7 @@ public sealed class PauseOverlay
         int screenH = Math.Max(1, Raylib.GetScreenHeight());
         ComputeLayout(screenW, screenH, out _, out Rectangle b0, out Rectangle b1, out Rectangle b2, out Rectangle b3);
         Vector2 mouse = Raylib.GetMousePosition();
+        bool mouseMoved = ScreenUiHelper.TrackMouseMovement(mouse, ref _lastMousePos, ref _hasLastMousePos);
 
         if (ScreenUiHelper.UpdateButtonInput(b0, mouse, _audio, ref _hovered[0]))
             return PauseAction.Resume;
@@ -99,10 +107,14 @@ public sealed class PauseOverlay
         if (ScreenUiHelper.UpdateButtonInput(b3, mouse, _audio, ref _hovered[3]))
             return PauseAction.Quit;
 
-        for (int i = 0; i < 4; i++)
+        if (mouseMoved)
         {
-            if (_hovered[i])
-                _selectedIndex = i;
+            _keyboardNavActive = false;
+            for (int i = 0; i < 4; i++)
+            {
+                if (_hovered[i])
+                    _selectedIndex = i;
+            }
         }
 
         return PauseAction.None;
@@ -158,10 +170,10 @@ public sealed class PauseOverlay
             UiTheme.WithAlpha(diffColor, eased),
             bold: true);
 
-        ScreenUiHelper.DrawButtonVisual(OffsetRect(b0, scaleOffset), "Continuar", _fonts, theme, _hovered[0], isPrimary: true, isDanger: false, _selectedIndex == 0, eased);
-        ScreenUiHelper.DrawButtonVisual(OffsetRect(b1, scaleOffset), "Tentar Novamente", _fonts, theme, _hovered[1], isPrimary: false, isDanger: false, _selectedIndex == 1, eased);
-        ScreenUiHelper.DrawButtonVisual(OffsetRect(b2, scaleOffset), "Configurações", _fonts, theme, _hovered[2], isPrimary: false, isDanger: false, _selectedIndex == 2, eased);
-        ScreenUiHelper.DrawButtonVisual(OffsetRect(b3, scaleOffset), "Voltar às Músicas", _fonts, theme, _hovered[3], isPrimary: false, isDanger: true, _selectedIndex == 3, eased);
+        ScreenUiHelper.DrawButtonVisual(OffsetRect(b0, scaleOffset), "Continuar", _fonts, theme, !_keyboardNavActive && _hovered[0], isPrimary: true, isDanger: false, _keyboardNavActive && _selectedIndex == 0, eased);
+        ScreenUiHelper.DrawButtonVisual(OffsetRect(b1, scaleOffset), "Tentar Novamente", _fonts, theme, !_keyboardNavActive && _hovered[1], isPrimary: false, isDanger: false, _keyboardNavActive && _selectedIndex == 1, eased);
+        ScreenUiHelper.DrawButtonVisual(OffsetRect(b2, scaleOffset), "Configurações", _fonts, theme, !_keyboardNavActive && _hovered[2], isPrimary: false, isDanger: false, _keyboardNavActive && _selectedIndex == 2, eased);
+        ScreenUiHelper.DrawButtonVisual(OffsetRect(b3, scaleOffset), "Voltar às Músicas", _fonts, theme, !_keyboardNavActive && _hovered[3], isPrimary: false, isDanger: true, _keyboardNavActive && _selectedIndex == 3, eased);
     }
 
     private static PauseAction IndexToAction(int idx) => idx switch
