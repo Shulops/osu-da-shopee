@@ -68,6 +68,7 @@ public sealed class GameplayScreen : IGameScreen
     private readonly float[] _spectrumBars = new float[32];
 
     private readonly float _circleRadius;
+    private readonly double _playbackRate;
     private readonly double _preemptMs;
     private readonly double _fadeInMs;
     private readonly double _w300;
@@ -169,10 +170,25 @@ public sealed class GameplayScreen : IGameScreen
         _sliderFollowScales = new float[_sortedObjects.Length];
         Array.Fill(_sliderFollowScales, 1.0f);
 
+        _playbackRate = double.IsFinite(settings.PlaybackSpeed) ? Math.Clamp(settings.PlaybackSpeed, 0.50, 4.00) : 1.0;
         _circleRadius = DifficultyMetrics.CircleRadiusOsuPx(context.Beatmap.Cs);
-        _preemptMs = DifficultyMetrics.PreemptMs(context.Beatmap.Ar);
-        _fadeInMs = DifficultyMetrics.FadeInMs(context.Beatmap.Ar);
-        (_w300, _w100, _w50, _) = DifficultyMetrics.HitWindowsMs(context.Beatmap.Od);
+        double basePreempt = DifficultyMetrics.PreemptMs(context.Beatmap.Ar);
+        double baseFadeIn = DifficultyMetrics.FadeInMs(context.Beatmap.Ar);
+        if (_playbackRate > 1.50)
+        {
+            // Keep approach circles readable even at extreme 2x–4x speeds (~260ms real-time floor)
+            _preemptMs = Math.Max(basePreempt, 260.0 * _playbackRate);
+            _fadeInMs = _preemptMs * (baseFadeIn / Math.Max(1.0, basePreempt));
+        }
+        else
+        {
+            _preemptMs = basePreempt;
+            _fadeInMs = baseFadeIn;
+        }
+        (double bw300, double bw100, double bw50, _) = DifficultyMetrics.HitWindowsMs(context.Beatmap.Od);
+        _w300 = _playbackRate > 1.50 ? Math.Max(bw300, 22.0 * _playbackRate) : bw300;
+        _w100 = _playbackRate > 1.50 ? Math.Max(bw100, 56.0 * _playbackRate) : bw100;
+        _w50 = _playbackRate > 1.50 ? Math.Max(bw50, 96.0 * _playbackRate) : bw50;
 
         double maxObjEnd = 1000.0;
         for (int i = 0; i < _sortedObjects.Length; i++)
@@ -183,7 +199,7 @@ public sealed class GameplayScreen : IGameScreen
         }
         _mapEndMs = Math.Max(maxObjEnd, context.Metadata.DurationMs);
 
-        _session = new GameplaySession(context.Beatmap, settings.NoFailEnabled);
+        _session = new GameplaySession(context.Beatmap, settings.NoFailEnabled, _playbackRate);
         _playfield = PlayfieldTransform.Create(1280f, 720f);
     }
 
@@ -378,7 +394,7 @@ public sealed class GameplayScreen : IGameScreen
 
     private void RestartTrack()
     {
-        _session = new GameplaySession(_context.Beatmap, _settings.NoFailEnabled);
+        _session = new GameplaySession(_context.Beatmap, _settings.NoFailEnabled, _playbackRate);
         _hitEvents.Clear();
         Array.Clear(_wasCompleted);
         Array.Fill(_sliderFollowScales, 1.0f);
@@ -438,8 +454,8 @@ public sealed class GameplayScreen : IGameScreen
     {
         _isPaused = false;
         _input.EnterGameplay(_settings, Raylib.GetMousePosition(), resetPressCounts: false);
-        double maxRewind = Math.Max(0.0, _pauseTimeMs - LeadInStartMs);
-        double rewindMs = Math.Min(1000.0, maxRewind);
+        double maxRewind = Math.Max(0.0, _pauseTimeMs - LeadInStartMs * _playbackRate);
+        double rewindMs = Math.Min(1000.0 * _playbackRate, maxRewind);
         _resumeBannerUntilMs = _pauseTimeMs;
         _resumeTotalRewindMs = rewindMs;
         _audio.ResumeGameplay(rewindMs);
@@ -1311,8 +1327,8 @@ public sealed class GameplayScreen : IGameScreen
             _fonts.DrawTextRight(_cachedAccStr, new Vector2(ringCenter.X - ringRadius - 12f, 61f), 22, new Color(0, 0, 0, 140), bold: true);
         _fonts.DrawTextRight(_cachedAccStr, new Vector2(ringCenter.X - ringRadius - 12f, 59f), 22, theme.PrimaryAccent, bold: true);
 
-        int curSec = Math.Max(0, (int)Math.Floor(Math.Max(0.0, tMs) / 1000.0));
-        int totSec = Math.Max(1, (int)Math.Ceiling(_mapEndMs / 1000.0));
+        int curSec = Math.Max(0, (int)Math.Floor((Math.Max(0.0, tMs) / _playbackRate) / 1000.0));
+        int totSec = Math.Max(1, (int)Math.Ceiling((_mapEndMs / _playbackRate) / 1000.0));
         if (curSec != _cachedCurSec || totSec != _cachedTotalSec)
         {
             _cachedCurSec = curSec;
@@ -1320,6 +1336,23 @@ public sealed class GameplayScreen : IGameScreen
             _cachedTimeStr = $"{curSec / 60:D2}:{curSec % 60:D2} / {totSec / 60:D2}:{totSec % 60:D2}";
         }
         _fonts.DrawTextRight(_cachedTimeStr, new Vector2(screenW - rightMargin, 96f), 13, theme.TextMuted, bold: true);
+
+        if (Math.Abs(_playbackRate - 1.0) > 0.01)
+        {
+            string rateText = $"VEL {_playbackRate:F2}x";
+            Vector2 rateSize = _fonts.MeasureText(rateText, 12, bold: true);
+            float pillW = rateSize.X + 18f;
+            Rectangle pill = new(screenW - rightMargin - pillW, 118f, pillW, 24f);
+            Color rateCol = _playbackRate > 1.0 ? theme.SecondaryAccent : theme.PrimaryAccent;
+            Raylib.DrawRectangleRounded(pill, 0.48f, 6, UiTheme.WithAlpha(rateCol, theme.IsLightMode ? 0.16f : 0.28f));
+            Raylib.DrawRectangleRoundedLinesEx(pill, 0.48f, 6, 1.15f, UiTheme.WithAlpha(rateCol, 0.85f));
+            _fonts.DrawTextCentered(
+                rateText,
+                new Vector2(pill.X + pill.Width * 0.5f, pill.Y + pill.Height * 0.5f),
+                12,
+                theme.IsLightMode ? theme.TextPrimary : Color.White,
+                bold: true);
+        }
 
         // 3. Bottom-Left: Punchy Combo Counter + Combo Burst Toast
         if (_session.Combo != _cachedCombo)

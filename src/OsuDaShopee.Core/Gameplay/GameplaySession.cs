@@ -82,11 +82,13 @@ public sealed class GameplaySession
     private readonly double _w50;
     private readonly double _missWindow;
     private readonly int _diffMult;
+    private readonly double _playbackRate;
+    private readonly double _speedScoreMultiplier;
 
     private double _lastUpdateTimeMs = double.NaN;
     private int _completedCount;
 
-    public GameplaySession(Beatmap beatmap, bool noFail = false)
+    public GameplaySession(Beatmap beatmap, bool noFail = false, double playbackRate = 1.0)
     {
         ArgumentNullException.ThrowIfNull(beatmap);
 
@@ -126,14 +128,35 @@ public sealed class GameplaySession
         _activeDrainIntervals = HpSystem.BuildActiveDrainIntervals(_objects, out _, out _);
         _hp = new HpSystem(beatmap.Hp, beatmap.HpDrainMultiplier, noFail);
 
+        _playbackRate = double.IsFinite(playbackRate) ? System.Math.Clamp(playbackRate, 0.50, 4.00) : 1.0;
+        _speedScoreMultiplier = _playbackRate > 1.001
+            ? 1.0 + (_playbackRate - 1.0) * 0.25
+            : (_playbackRate < 0.999 ? 0.50 + 0.50 * _playbackRate : 1.0);
+
         _circleRadius = DifficultyMetrics.CircleRadiusOsuPx(beatmap.Cs);
-        (_w300, _w100, _w50, _missWindow) = DifficultyMetrics.HitWindowsMs(beatmap.Od);
+        (double baseW300, double baseW100, double baseW50, double baseMiss) = DifficultyMetrics.HitWindowsMs(beatmap.Od);
+        if (_playbackRate > 1.50)
+        {
+            // Keep extreme high-speed rates (2x–4x) demanding yet physically hittable at 144Hz–240Hz
+            _w300 = System.Math.Max(baseW300, 22.0 * _playbackRate);
+            _w100 = System.Math.Max(baseW100, 56.0 * _playbackRate);
+            _w50 = System.Math.Max(baseW50, 96.0 * _playbackRate);
+            _missWindow = System.Math.Max(baseMiss, 140.0 * _playbackRate);
+        }
+        else
+        {
+            _w300 = baseW300;
+            _w100 = baseW100;
+            _w50 = baseW50;
+            _missWindow = baseMiss;
+        }
         _diffMult = DifficultyMetrics.DifficultyMultiplier(beatmap.Cs, beatmap.Od, beatmap.Hp);
 
         IsFinished = _objects.Length == 0;
     }
 
     public Beatmap Beatmap { get; }
+    public double PlaybackRate => _playbackRate;
     public long Score { get; private set; }
     public int Combo { get; private set; }
     public int MaxCombo { get; private set; }
@@ -725,8 +748,13 @@ public sealed class GameplaySession
         _ => 0L
     };
 
-    private static long ComputeScorePoints(long basePts, int combo, int diffMult) =>
-        basePts + (long)System.Math.Round(basePts * (System.Math.Max(0, combo - 1) * diffMult) / 25.0);
+    private long ComputeScorePoints(long basePts, int combo, int diffMult)
+    {
+        long raw = basePts + (long)System.Math.Round(basePts * (System.Math.Max(0, combo - 1) * diffMult) / 25.0);
+        return System.Math.Abs(_speedScoreMultiplier - 1.0) < 1e-6
+            ? raw
+            : (long)System.Math.Round(raw * _speedScoreMultiplier);
+    }
 
     private static Vector2 GetHeadPosition(HitObject obj, ObjectRuntimeState state) =>
         state.Curve is not null ? state.Curve.PositionAtProgress(0.0) : obj.Position;

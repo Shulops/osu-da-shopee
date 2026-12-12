@@ -23,6 +23,7 @@ public sealed class SettingsOverlay : IGameScreen
     private const int ControlMusicVolume = 105;
     private const int ControlSfxVolume = 106;
     private const int ControlAudioOffset = 107;
+    private const int ControlPlaybackSpeed = 108;
     private const double BeatIntervalMs = 500.0; // 120 BPM metronome
 
     private readonly UserSettings _settings;
@@ -804,6 +805,27 @@ public sealed class SettingsOverlay : IGameScreen
             _settings.SfxVolume = newSfx;
             changed = true;
         }
+        y += 64f;
+
+        float rawSpeed = UiPrimitives.DrawSlider(
+            new Rectangle(x, y, width, 54f),
+            "Velocidade da Música (0.50x a 4.00x)",
+            $"{_settings.PlaybackSpeed:F2}x",
+            _settings.PlaybackSpeed,
+            0.50f,
+            4.00f,
+            _fonts,
+            theme,
+            ref _activeDragId,
+            ControlPlaybackSpeed,
+            alpha,
+            interactable);
+        float snappedSpeed = MathF.Round(rawSpeed * 20f) / 20f;
+        if (MathF.Abs(snappedSpeed - _settings.PlaybackSpeed) > 0.005f)
+        {
+            _settings.PlaybackSpeed = snappedSpeed;
+            changed = true;
+        }
         y += 66f;
 
         int offsetRounded = (int)Math.Round(_settings.GlobalAudioOffsetMs);
@@ -1062,7 +1084,7 @@ public sealed class SettingsOverlay : IGameScreen
     {
         SettingsTab.Visual => 555f,
         SettingsTab.Controls => 410f,
-        SettingsTab.Audio => 375f,
+        SettingsTab.Audio => 440f,
         _ => 380f
     };
 

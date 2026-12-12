@@ -51,6 +51,7 @@ public sealed class UserSettings
     private double _globalAudioOffsetMs;
     private float _backgroundDim = 0.75f;
     private float _cursorSize = 1.0f;
+    private float _playbackSpeed = 1.0f;
 
     public VisualThemeId Theme { get; set; } = VisualThemeId.NeonGlass;
     public bool RawInputEnabled { get; set; } = true;
@@ -109,6 +110,12 @@ public sealed class UserSettings
 
     public bool CursorTrailEnabled { get; set; } = true;
     public bool NoFailEnabled { get; set; }
+
+    public float PlaybackSpeed
+    {
+        get => _playbackSpeed;
+        set => _playbackSpeed = ClampFinite(value, 0.50f, 4.00f, 1.00f);
+    }
 
     public string ToJson()
     {

@@ -586,4 +586,54 @@ public class GameplayRulesetTests
             }
         ]
     };
+
+    [Fact]
+    public void PlaybackSpeedUpTo4x_ScalesStarRatingAwardsBonusScoreAndPersistsInSettings()
+    {
+        var map = new Beatmap
+        {
+            Id = "speed-4x-test",
+            Cs = 4f,
+            Od = 8f,
+            Ar = 9f,
+            Hp = 5f,
+            Objects =
+            [
+                new HitCircle { StartTimeMs = 1000, Position = new Vector2(100f, 100f) },
+                new HitCircle { StartTimeMs = 1400, Position = new Vector2(360f, 260f) },
+                new HitCircle { StartTimeMs = 1800, Position = new Vector2(120f, 280f) },
+                new HitCircle { StartTimeMs = 2200, Position = new Vector2(380f, 120f) }
+            ]
+        };
+
+        var srCalc = new OsuDaShopee.Core.Generator.StarRatingCalculator();
+        double sr1x = srCalc.ComputeStarRating(map, 1.0);
+        double sr2x = srCalc.ComputeStarRating(map, 2.0);
+        double sr4x = srCalc.ComputeStarRating(map, 4.0);
+        Assert.True(sr1x < sr2x && sr2x < sr4x, $"Expected SR 1x ({sr1x:F2}) < 2x ({sr2x:F2}) < 4x ({sr4x:F2})");
+
+        var session1x = new GameplaySession(map, noFail: false, playbackRate: 1.0);
+        var session4x = new GameplaySession(map, noFail: false, playbackRate: 4.0);
+        var events = new List<HitEvent>();
+
+        foreach (HitObject obj in map.Objects)
+        {
+            session1x.Update(obj.StartTimeMs, new GameplayInputState(obj.Position, 1, true), events);
+            session4x.Update(obj.StartTimeMs, new GameplayInputState(obj.Position, 1, true), events);
+        }
+
+        Assert.Equal(4, session4x.Count300);
+        Assert.Equal(0, session4x.CountMiss);
+        Assert.True(session4x.Score > session1x.Score, $"Expected 4x speed score ({session4x.Score}) > 1x score ({session1x.Score})");
+
+        var settings = new OsuDaShopee.Core.Settings.UserSettings { PlaybackSpeed = 4.0f };
+        string json = settings.ToJson();
+        OsuDaShopee.Core.Settings.UserSettings parsed = OsuDaShopee.Core.Settings.UserSettings.FromJson(json);
+        Assert.Equal(4.0f, parsed.PlaybackSpeed, precision: 3);
+
+        parsed.PlaybackSpeed = 12.0f;
+        Assert.Equal(4.0f, parsed.PlaybackSpeed, precision: 3);
+        parsed.PlaybackSpeed = 0.1f;
+        Assert.Equal(0.5f, parsed.PlaybackSpeed, precision: 3);
+    }
 }

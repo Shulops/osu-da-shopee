@@ -105,6 +105,8 @@ public sealed class AudioEngine : IDisposable
         Mixer.MasterVolume = settings.MasterVolume;
         Mixer.MusicVolume = settings.MusicVolume;
         Mixer.SfxVolume = settings.SfxVolume;
+        Mixer.PlaybackRate = settings.PlaybackSpeed;
+        Clock.PlaybackRate = settings.PlaybackSpeed;
         Clock.GlobalAudioOffsetMs = settings.GlobalAudioOffsetMs;
     }
 
@@ -128,12 +130,14 @@ public sealed class AudioEngine : IDisposable
     public void StartGameplayTrack(float[] stereoPcm, int sampleRate, double leadInStartMs = -1800.0)
     {
         Mixer.LoadMusic(stereoPcm, sampleRate);
+        double rate = Mixer.PlaybackRate;
+        double scaledLeadIn = leadInStartMs < 0.0 ? leadInStartMs * rate : leadInStartMs;
         double offset = double.IsFinite(Clock.GlobalAudioOffsetMs) ? Clock.GlobalAudioOffsetMs : 0.0;
-        double audioStartMs = leadInStartMs - offset;
+        double audioStartMs = scaledLeadIn - offset;
         if (audioStartMs > 0.0)
             Mixer.SeekMs(audioStartMs);
 
-        Clock.StartWithLeadIn(leadInStartMs);
+        Clock.StartWithLeadIn(scaledLeadIn);
     }
 
     public void PlayPreview(float[] stereoPcm, int sampleRate, double startMs)
@@ -217,6 +221,7 @@ public sealed class AudioEngine : IDisposable
     private double ComputeHardwareMusicTimeMs()
     {
         Mixer.GetSyncSnapshot(out long mixedFrames, out long totalMixedOutputFrames);
+        double rate = Mixer.PlaybackRate;
         double mixedMs = (mixedFrames * 1000.0) / SampleRate;
 
         if (!IsHardwareActive || _player is null)
@@ -235,7 +240,7 @@ public sealed class AudioEngine : IDisposable
                 if (double.IsFinite(queuedFrames))
                 {
                     double clampedQueuedFrames = Math.Clamp(queuedFrames, 0.0, SampleRate * 0.25);
-                    return ((mixedFrames - clampedQueuedFrames) * 1000.0) / SampleRate;
+                    return ((mixedFrames - clampedQueuedFrames * rate) * 1000.0) / SampleRate;
                 }
             }
         }
@@ -244,6 +249,6 @@ public sealed class AudioEngine : IDisposable
             // Fall back to EstimatedHardwareLatencyMs if device endpoint resets mid-stream.
         }
 
-        return mixedMs - EstimatedHardwareLatencyMs;
+        return mixedMs - EstimatedHardwareLatencyMs * rate;
     }
 }

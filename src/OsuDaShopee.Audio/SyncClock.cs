@@ -12,6 +12,7 @@ public sealed class SyncClock
 
     public double CurrentTimeMs { get; private set; }
     public double GlobalAudioOffsetMs { get; set; }
+    public double PlaybackRate { get; set; } = 1.0;
     public bool IsRunning { get; private set; }
     public bool HasMusicStarted { get; private set; }
 
@@ -64,8 +65,9 @@ public sealed class SyncClock
             return;
 
         double safeDelta = double.IsFinite(qpcDeltaMs) && qpcDeltaMs > 0.0 ? qpcDeltaMs : 0.0;
+        double safeRate = double.IsFinite(PlaybackRate) ? Math.Clamp(PlaybackRate, 0.50, 4.00) : 1.0;
         double previousFrameTimeMs = CurrentTimeMs;
-        double steppedTimeMs = previousFrameTimeMs + safeDelta;
+        double steppedTimeMs = previousFrameTimeMs + safeDelta * safeRate;
 
         double offset = double.IsFinite(GlobalAudioOffsetMs) ? GlobalAudioOffsetMs : 0.0;
         bool startedThisStep = false;
@@ -87,10 +89,13 @@ public sealed class SyncClock
         double error = targetMs - steppedTimeMs;
         double absError = Math.Abs(error);
 
+        double fineThreshold = FineDriftThresholdMs * safeRate;
+        double coarseThreshold = CoarseDriftThresholdMs * safeRate;
+
         double corrected;
-        if (absError <= FineDriftThresholdMs)
+        if (absError <= fineThreshold)
             corrected = steppedTimeMs + error * FinePllFactor;
-        else if (absError <= CoarseDriftThresholdMs)
+        else if (absError <= coarseThreshold)
             corrected = steppedTimeMs + error * CoarsePllFactor;
         else
             corrected = targetMs;

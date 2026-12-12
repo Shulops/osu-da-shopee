@@ -19,13 +19,17 @@ public sealed class StarRatingCalculator
     private const double AimStarMultiplier = 0.34;
     private const double SpeedStarMultiplier = 0.30;
 
-    public double ComputeStarRating(Beatmap beatmap)
+    public double ComputeStarRating(Beatmap beatmap) =>
+        ComputeStarRating(beatmap, playbackRate: 1.0);
+
+    public double ComputeStarRating(Beatmap beatmap, double playbackRate)
     {
         ArgumentNullException.ThrowIfNull(beatmap);
 
         if (beatmap.Objects is null || beatmap.Objects.Count <= 1)
             return 0.0;
 
+        double safeRate = double.IsFinite(playbackRate) ? System.Math.Clamp(playbackRate, 0.5, 4.0) : 1.0;
         HitObject[] objects = HpSystem.SortObjectsByStartTime(beatmap.Objects);
         float cs = float.IsFinite(beatmap.Cs) ? System.Math.Clamp(beatmap.Cs, 0f, 10f) : 4f;
         double radius = System.Math.Max(8.0, DifficultyMetrics.CircleRadiusOsuPx(cs));
@@ -34,7 +38,7 @@ public sealed class StarRatingCalculator
         var aimPeaks = new List<double>();
         var speedPeaks = new List<double>();
 
-        double firstStartMs = double.IsFinite(objects[0].StartTimeMs) ? objects[0].StartTimeMs : 0.0;
+        double firstStartMs = (double.IsFinite(objects[0].StartTimeMs) ? objects[0].StartTimeMs : 0.0) / safeRate;
         double currentSectionEnd = System.Math.Ceiling(firstStartMs / SectionLengthMs) * SectionLengthMs;
         if (currentSectionEnd <= firstStartMs)
             currentSectionEnd += SectionLengthMs;
@@ -49,8 +53,9 @@ public sealed class StarRatingCalculator
         {
             HitObject prev = objects[i - 1];
             HitObject curr = objects[i];
-            double currTimeMs = double.IsFinite(curr.StartTimeMs) && curr.StartTimeMs >= lastStrainTimeMs
-                ? curr.StartTimeMs
+            double rawScaledMs = double.IsFinite(curr.StartTimeMs) ? curr.StartTimeMs / safeRate : lastStrainTimeMs;
+            double currTimeMs = rawScaledMs >= lastStrainTimeMs
+                ? rawScaledMs
                 : lastStrainTimeMs;
 
             int sectionSteps = 0;

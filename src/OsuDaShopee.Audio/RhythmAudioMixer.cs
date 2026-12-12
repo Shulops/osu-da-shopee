@@ -41,6 +41,7 @@ public sealed class RhythmAudioMixer : ISampleProvider
     private float _masterVolume = 0.85f;
     private float _musicVolume = 0.80f;
     private float _sfxVolume = 0.90f;
+    private long _playbackRateBits = BitConverter.DoubleToInt64Bits(1.0);
 
     public RhythmAudioMixer(int sampleRate, Dictionary<SoundEffectId, float[]> hitsounds)
     {
@@ -151,6 +152,16 @@ public sealed class RhythmAudioMixer : ISampleProvider
         set => Volatile.Write(ref _sfxVolume, ClampVolume(value, Volatile.Read(ref _sfxVolume)));
     }
 
+    public double PlaybackRate
+    {
+        get => BitConverter.Int64BitsToDouble(Interlocked.Read(ref _playbackRateBits));
+        set
+        {
+            double clamped = double.IsFinite(value) ? Math.Clamp(value, 0.50, 4.00) : 1.0;
+            Interlocked.Exchange(ref _playbackRateBits, BitConverter.DoubleToInt64Bits(clamped));
+        }
+    }
+
     public void LoadMusic(float[] stereoPcm, int sampleRate)
     {
         ArgumentNullException.ThrowIfNull(stereoPcm);
@@ -193,8 +204,10 @@ public sealed class RhythmAudioMixer : ISampleProvider
         if (track is null)
             return;
 
-        long targetFrame = Math.Clamp((long)Math.Round((ms / 1000.0) * _sampleRate), 0L, track.FrameCount);
+        double targetPos = Math.Clamp((ms / 1000.0) * _sampleRate, 0.0, track.FrameCount);
+        long targetFrame = (long)Math.Round(targetPos);
         Interlocked.Increment(ref track.SeekGeneration);
+        Interlocked.Exchange(ref track.FrameCursorBits, BitConverter.DoubleToInt64Bits(targetPos));
         Interlocked.Exchange(ref track.FrameCursor, targetFrame);
         Interlocked.Increment(ref track.SeekGeneration);
     }
@@ -274,25 +287,75 @@ public sealed class RhythmAudioMixer : ISampleProvider
         MusicTrack? track = Volatile.Read(ref _currentTrack);
         bool trackIsPlaying = track is not null && Volatile.Read(ref track.IsPlaying) != 0;
         long seekGen = 0;
-        long startFrame = 0;
-        int framesToCopy = 0;
+        long startPosBits = 0;
+        double endPos = 0.0;
+        double rate = PlaybackRate;
 
         if (track is not null && trackIsPlaying && framesRequested > 0)
         {
             seekGen = Volatile.Read(ref track.SeekGeneration);
             if ((seekGen & 1L) == 0)
             {
-                startFrame = Interlocked.Read(ref track.FrameCursor);
-                long availableFrames = track.FrameCount - startFrame;
-                framesToCopy = availableFrames > 0 ? (int)Math.Min(framesRequested, availableFrames) : 0;
-
+                startPosBits = Interlocked.Read(ref track.FrameCursorBits);
+                double startPos = BitConverter.Int64BitsToDouble(startPosBits);
                 float[] pcm = track.StereoPcm;
-                for (int f = 0; f < framesToCopy; f++)
+
+                if (Math.Abs(rate - 1.0) < 1e-4)
                 {
-                    int srcIdx = (int)((startFrame + f) << 1);
-                    int dstIdx = f << 1;
-                    buffer[dstIdx] = pcm[srcIdx] * musicGain;
-                    buffer[dstIdx + 1] = pcm[srcIdx + 1] * musicGain;
+                    long startFrame = Math.Clamp((long)Math.Floor(startPos), 0L, track.FrameCount);
+                    long availableFrames = track.FrameCount - startFrame;
+                    int framesToCopy = availableFrames > 0 ? (int)Math.Min(framesRequested, availableFrames) : 0;
+
+                    for (int f = 0; f < framesToCopy; f++)
+                    {
+                        int srcIdx = (int)((startFrame + f) << 1);
+                        int dstIdx = f << 1;
+                        buffer[dstIdx] = pcm[srcIdx] * musicGain;
+                        buffer[dstIdx + 1] = pcm[srcIdx + 1] * musicGain;
+                    }
+
+                    endPos = Math.Min(track.FrameCount, startFrame + framesToCopy);
+                }
+                else
+                {
+                    int framesProduced = 0;
+                    bool reachedEnd = false;
+                    long maxIdx = track.FrameCount - 1;
+
+                    if (maxIdx >= 0)
+                    {
+                        for (int f = 0; f < framesRequested; f++)
+                        {
+                            double srcPos = startPos + f * rate;
+                            if (srcPos >= track.FrameCount)
+                            {
+                                reachedEnd = true;
+                                break;
+                            }
+
+                            long idx0 = (long)srcPos;
+                            if (idx0 > maxIdx) idx0 = maxIdx;
+                            long idx1 = idx0 < maxIdx ? idx0 + 1 : idx0;
+                            float frac = (float)(srcPos - idx0);
+                            float invFrac = 1.0f - frac;
+
+                            int s0 = (int)(idx0 << 1);
+                            int s1 = (int)(idx1 << 1);
+                            int dstIdx = f << 1;
+
+                            buffer[dstIdx] = (pcm[s0] * invFrac + pcm[s1] * frac) * musicGain;
+                            buffer[dstIdx + 1] = (pcm[s0 + 1] * invFrac + pcm[s1 + 1] * frac) * musicGain;
+                            framesProduced++;
+                        }
+                    }
+                    else
+                    {
+                        reachedEnd = true;
+                    }
+
+                    endPos = reachedEnd
+                        ? track.FrameCount
+                        : Math.Min(track.FrameCount, startPos + framesProduced * rate);
                 }
             }
         }
@@ -347,12 +410,14 @@ public sealed class RhythmAudioMixer : ISampleProvider
 
         if (track is not null && trackIsPlaying && framesRequested > 0 && (seekGen & 1L) == 0)
         {
-            long endFrame = startFrame + framesToCopy;
+            long endPosBits = BitConverter.DoubleToInt64Bits(endPos);
             if (ReferenceEquals(Volatile.Read(ref _currentTrack), track) &&
                 Volatile.Read(ref track.SeekGeneration) == seekGen &&
-                Interlocked.CompareExchange(ref track.FrameCursor, endFrame, startFrame) == startFrame)
+                Interlocked.CompareExchange(ref track.FrameCursorBits, endPosBits, startPosBits) == startPosBits)
             {
-                if (endFrame >= track.FrameCount)
+                long endFrame = (long)Math.Round(endPos);
+                Interlocked.Exchange(ref track.FrameCursor, endFrame);
+                if (endPos >= track.FrameCount)
                     Volatile.Write(ref track.IsPlaying, 0);
             }
         }
@@ -529,6 +594,7 @@ public sealed class RhythmAudioMixer : ISampleProvider
         public readonly float[] StereoPcm;
         public readonly long FrameCount;
         public long FrameCursor;
+        public long FrameCursorBits;
         public long SeekGeneration;
         public int IsPlaying;
 
@@ -536,6 +602,7 @@ public sealed class RhythmAudioMixer : ISampleProvider
         {
             StereoPcm = stereoPcm;
             FrameCount = stereoPcm.Length / 2;
+            FrameCursorBits = BitConverter.DoubleToInt64Bits(0.0);
         }
     }
 }

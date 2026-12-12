@@ -46,6 +46,10 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     private float _lastMusicEnergy;
 
     private readonly BeatmapGeneratorPipeline _pipeline = new();
+    private readonly StarRatingCalculator _srCalculator = new();
+    private string _cachedScaledSrMapId = string.Empty;
+    private float _cachedScaledSrRate = -1f;
+    private double _cachedScaledSrValue;
     private readonly DemoTrackBundle _demoBundle;
     private readonly LibrarySongEntry _demoEntry;
     private readonly List<LibrarySongEntry> _allSongs = new();
@@ -1732,13 +1736,22 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 bold: true);
         }
 
-        // Crisp high-contrast metadata pills at bottom of hero info
+        // Crisp high-contrast metadata pills at bottom of hero info (live-scaled by PlaybackSpeed!)
+        float speed = _settings.PlaybackSpeed;
+        bool isRateModded = MathF.Abs(speed - 1.0f) > 0.01f;
         float pillsY = heroCard.Y + heroCard.Height - coverPad - 30f;
         float px = metaX;
-        px += DrawInfoPill(px, pillsY, FormatBpmLabel(entry.Metadata), theme.PrimaryAccent, theme) + 8f;
-        px += DrawInfoPill(px, pillsY, ScreenUiHelper.FormatClockMmSs(entry.Metadata.DurationMs), theme.SecondaryAccent, theme) + 8f;
+        px += DrawInfoPill(px, pillsY, FormatBpmLabel(entry.Metadata, speed), theme.PrimaryAccent, theme) + 8f;
+        px += DrawInfoPill(px, pillsY, ScreenUiHelper.FormatClockMmSs(entry.Metadata.DurationMs / speed), theme.SecondaryAccent, theme) + 8f;
         if (activeMap is not null)
-            px += DrawInfoPill(px, pillsY, $"★ {activeMap.StarRating:F2}", GetStarTierColor(activeMap.StarRating, theme), theme) + 8f;
+        {
+            double effSr = GetEffectiveStarRating(activeMap, speed);
+            px += DrawInfoPill(px, pillsY, $"★ {effSr:F2}", GetStarTierColor(effSr, theme), theme) + 8f;
+        }
+        if (isRateModded)
+        {
+            px += DrawInfoPill(px, pillsY, $"VEL {speed:F2}x", new Color(251, 146, 60, 255), theme) + 8f;
+        }
         string modeTag = entry.IsBuiltInDemo ? "DEMO" : (entry.Metadata.IsImportedOsu ? "MAPA OSU!" : $"IA DSP v{entry.Metadata.GeneratorVersion}");
         px += DrawInfoPill(px, pillsY, modeTag, theme.EasyColor, theme) + 8f;
         if (entry.IsCurrentGenerationFavorited)
@@ -2193,7 +2206,8 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             else if (map.Objects[i] is Spinner) spinners++;
         }
         int totalObjs = Math.Max(1, map.Objects.Count);
-        double durSec = Math.Max(1.0, metadata.DurationMs / 1000.0);
+        float speed = _settings.PlaybackSpeed;
+        double durSec = Math.Max(1.0, (metadata.DurationMs / speed) / 1000.0);
         double nps = map.Objects.Count / durSec;
 
         _fonts.DrawText("COMPOSIÇÃO DO MAPA", new Vector2(compRect.X + 16f, compRect.Y + 12f), 11, theme.TextMuted, bold: true);
@@ -2231,9 +2245,9 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 UiTheme.WithAlpha(theme.PanelBorder, 0.24f));
 
             float r2Y = divY + 10f;
-            string bpmShort = FormatBpmLabel(metadata).Replace(" BPM", "");
+            string bpmShort = FormatBpmLabel(metadata, speed).Replace(" BPM", "");
             DrawMiniLegend(segX, r2Y, "Total Objetos", map.Objects.Count.ToString(), theme.TextMuted, theme);
-            DrawMiniLegend(segX + colW, r2Y, "Duração", ScreenUiHelper.FormatClockMmSs(metadata.DurationMs), theme.TextMuted, theme);
+            DrawMiniLegend(segX + colW, r2Y, "Duração", ScreenUiHelper.FormatClockMmSs(metadata.DurationMs / speed), theme.TextMuted, theme);
             DrawMiniLegend(segX + colW * 2f, r2Y, "BPM", bpmShort, theme.TextMuted, theme);
         }
 
@@ -2258,20 +2272,95 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
         if (row2H >= 134f)
         {
-            float divY = iy + 46f;
+            float divY = iy + 44f;
             Raylib.DrawLineEx(
                 new Vector2(infoRect.X + 16f, divY),
                 new Vector2(infoRect.X + infoRect.Width - 16f, divY),
                 1f,
                 UiTheme.WithAlpha(theme.PanelBorder, 0.24f));
 
-            float r2Y = divY + 10f;
-            string dispLabel = _settings.DisplayMode == DisplayMode.BorderlessFullscreen ? "Tela Cheia" : "Janela";
-            string dimLabel = $"{(int)MathF.Round(_settings.BackgroundDim * 100f)}%";
-            string nfLabel = _settings.NoFailEnabled ? "Ativo" : "Off";
-            DrawMiniLegend(infoRect.X + 16f, r2Y, "Exibição", dispLabel, theme.TextMuted, theme);
-            DrawMiniLegend(infoRect.X + 16f + iCol, r2Y, "Fundo Dim", dimLabel, theme.TextMuted, theme);
-            DrawMiniLegend(infoRect.X + 16f + iCol * 2f, r2Y, "No-Fail", nfLabel, _settings.NoFailEnabled ? theme.EasyColor : theme.TextMuted, theme);
+            // Interactive Speed Multiplier (0.50x to 4.00x) right in Song Select!
+            float speedLabelY = divY + 8f;
+            _fonts.DrawText("VELOCIDADE DA MÚSICA (ATÉ 4x)", new Vector2(infoRect.X + 16f, speedLabelY), 11, theme.TextMuted, bold: true);
+            string speedStatus = speed > 1.01f
+                ? $"{speed:F2}x  (+{(int)MathF.Round((speed - 1f) * 25f)}% score)"
+                : (speed < 0.99f ? $"{speed:F2}x  (Lento)" : "1.00x  (Normal)");
+            Color speedTagCol = speed > 1.01f
+                ? new Color(251, 146, 60, 255)
+                : theme.PrimaryAccent;
+            _fonts.DrawTextRight(speedStatus, new Vector2(infoRect.X + infoRect.Width - 16f, speedLabelY - 1f), 12, speedTagCol, bold: true);
+
+            float btnY = speedLabelY + 19f;
+            float btnH = MathF.Min(32f, infoRect.Y + infoRect.Height - btnY - 10f);
+            if (btnH >= 24f)
+            {
+                float rowX = infoRect.X + 16f;
+                float rowW = infoRect.Width - 32f;
+                const float gapBtn = 6f;
+                float stepBtnW = 34f;
+                float[] presets = [1.0f, 1.5f, 2.0f, 3.0f, 4.0f];
+                float presetW = (rowW - stepBtnW * 2f - gapBtn * (presets.Length + 1)) / presets.Length;
+
+                bool speedChanged = false;
+                if (UiPrimitives.DrawButton(
+                        new Rectangle(rowX, btnY, stepBtnW, btnH),
+                        "-",
+                        _fonts,
+                        theme,
+                        fontSize: 15,
+                        enabled: !blocked && speed > 0.51f,
+                        audio: _audio) && !blocked)
+                {
+                    _settings.PlaybackSpeed = MathF.Round(Math.Max(0.50f, speed - 0.25f) * 20f) / 20f;
+                    speedChanged = true;
+                }
+
+                float cx = rowX + stepBtnW + gapBtn;
+                for (int p = 0; p < presets.Length; p++)
+                {
+                    float pv = presets[p];
+                    bool activePreset = MathF.Abs(speed - pv) < 0.02f;
+                    string label = pv == MathF.Floor(pv) ? $"{(int)pv}x" : $"{pv:F1}x";
+                    Color pAccent = pv >= 3.0f
+                        ? new Color(244, 63, 94, 255)
+                        : (pv > 1.0f ? new Color(251, 146, 60, 255) : theme.PrimaryAccent);
+
+                    if (UiPrimitives.DrawButton(
+                            new Rectangle(cx, btnY, presetW, btnH),
+                            label,
+                            _fonts,
+                            theme,
+                            isSelected: activePreset,
+                            accentOverride: pAccent,
+                            fontSize: 13,
+                            enabled: !blocked,
+                            audio: _audio) && !blocked)
+                    {
+                        _settings.PlaybackSpeed = pv;
+                        speedChanged = true;
+                    }
+                    cx += presetW + gapBtn;
+                }
+
+                if (UiPrimitives.DrawButton(
+                        new Rectangle(cx, btnY, stepBtnW, btnH),
+                        "+",
+                        _fonts,
+                        theme,
+                        fontSize: 15,
+                        enabled: !blocked && speed < 3.99f,
+                        audio: _audio) && !blocked)
+                {
+                    _settings.PlaybackSpeed = MathF.Round(Math.Min(4.00f, speed + 0.25f) * 20f) / 20f;
+                    speedChanged = true;
+                }
+
+                if (speedChanged)
+                {
+                    _audio.ApplySettings(_settings);
+                    try { _store.SaveSettings(_settings); } catch { }
+                }
+            }
         }
         else if (row2H >= 102f)
         {
@@ -2984,10 +3073,29 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         return rawStage;
     }
 
-    private static string FormatBpmLabel(BeatmapSetMetadata metadata)
+    private double GetEffectiveStarRating(Beatmap map, float speed)
     {
-        double min = metadata.MinBpm > 1.0 ? metadata.MinBpm : 120.0;
-        double max = metadata.MaxBpm > 1.0 ? metadata.MaxBpm : min;
+        if (MathF.Abs(speed - 1.0f) <= 0.01f)
+            return map.StarRating;
+
+        string key = !string.IsNullOrWhiteSpace(map.Id) ? map.Id : $"{map.DisplayDifficultyName}-{map.Objects.Count}";
+        if (string.Equals(_cachedScaledSrMapId, key, StringComparison.Ordinal) &&
+            MathF.Abs(_cachedScaledSrRate - speed) < 0.005f)
+        {
+            return _cachedScaledSrValue;
+        }
+
+        _cachedScaledSrMapId = key;
+        _cachedScaledSrRate = speed;
+        _cachedScaledSrValue = _srCalculator.ComputeStarRating(map, speed);
+        return _cachedScaledSrValue;
+    }
+
+    private static string FormatBpmLabel(BeatmapSetMetadata metadata, float speed = 1.0f)
+    {
+        double rate = float.IsFinite(speed) ? Math.Clamp(speed, 0.5, 4.0) : 1.0;
+        double min = (metadata.MinBpm > 1.0 ? metadata.MinBpm : 120.0) * rate;
+        double max = (metadata.MaxBpm > 1.0 ? metadata.MaxBpm : (metadata.MinBpm > 1.0 ? metadata.MinBpm : 120.0)) * rate;
         if (Math.Abs(max - min) < 1.5)
             return $"{(int)Math.Round(min)} BPM";
         return $"{(int)Math.Round(min)}–{(int)Math.Round(max)} BPM";

@@ -764,4 +764,53 @@ public sealed class AudioEngineTests
                 Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void RhythmAudioMixerAndSyncClock_UpTo4xPlaybackSpeed_AdvanceProportionallyAndZeroAlloc()
+    {
+        const int sampleRate = 48000;
+        Dictionary<SoundEffectId, float[]> hitsounds = ProceduralHitsounds.BuildAll(sampleRate);
+        var mixer = new RhythmAudioMixer(sampleRate, hitsounds);
+
+        // 4 seconds of stereo sine audio @ 48kHz
+        var music = new float[sampleRate * 4 * 2];
+        for (int i = 0; i < sampleRate * 4; i++)
+        {
+            float s = 0.4f * MathF.Sin(2f * MathF.PI * 440f * i / sampleRate);
+            music[i * 2] = s;
+            music[i * 2 + 1] = s;
+        }
+
+        mixer.LoadMusic(music, sampleRate);
+        mixer.PlaybackRate = 4.0;
+        Assert.Equal(4.0, mixer.PlaybackRate, precision: 6);
+        mixer.Play();
+
+        var chunk = new float[480 * 2]; // 10ms output block -> at 4.0x advances 40ms (1920 source frames)!
+        mixer.Read(chunk.AsSpan());
+        Assert.InRange(mixer.MixedMusicFrames, 1918, 1922);
+        Assert.All(chunk, s => Assert.True(float.IsFinite(s) && MathF.Abs(s) <= 1.0f));
+
+        // Zero allocations during 4x variable-rate resampling
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        for (int step = 0; step < 25; step++)
+            mixer.Read(chunk.AsSpan());
+        long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+        Assert.Equal(allocBefore, allocAfter);
+
+        // SyncClock advances at 4.0x during lead-in and playback
+        var clock = new SyncClock { PlaybackRate = 4.0 };
+        clock.StartWithLeadIn(-400.0);
+        clock.Update(50.0, 0.0, false); // 50ms real * 4 = +200ms song time -> -200ms
+        Assert.Equal(-200.0, clock.CurrentTimeMs, precision: 3);
+        clock.Update(60.0, 40.0, true); // +240ms -> +40ms (music started!)
+        Assert.True(clock.HasMusicStarted);
+        Assert.InRange(clock.CurrentTimeMs, 35.0, 45.0);
+
+        // Clamping out-of-range rates safely
+        mixer.PlaybackRate = 99.0;
+        Assert.Equal(4.0, mixer.PlaybackRate, precision: 6);
+        mixer.PlaybackRate = 0.1;
+        Assert.Equal(0.5, mixer.PlaybackRate, precision: 6);
+    }
 }
