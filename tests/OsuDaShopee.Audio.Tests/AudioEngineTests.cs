@@ -173,6 +173,49 @@ public sealed class AudioEngineTests
     }
 
     [Fact]
+    public void RhythmAudioMixer_WsolaPitchPreserving_ProducesFiniteAudioAndAdvancesCursorByRate()
+    {
+        Dictionary<SoundEffectId, float[]> hitsounds = ProceduralHitsounds.BuildAll(48000);
+        var mixer = new RhythmAudioMixer(48000, hitsounds)
+        {
+            MasterVolume = 1.0f,
+            MusicVolume = 1.0f,
+            SfxVolume = 0.0f
+        };
+
+        // 2 seconds of 440 Hz stereo sine wave
+        int frames = 96000;
+        var music = new float[frames * 2];
+        for (int i = 0; i < frames; i++)
+        {
+            float val = 0.5f * MathF.Sin(2f * MathF.PI * 440f * i / 48000f);
+            music[i * 2] = val;
+            music[i * 2 + 1] = val;
+        }
+
+        mixer.LoadMusic(music, 48000);
+        mixer.PlaybackRate = 2.0;
+        mixer.Play();
+
+        var buf = new float[4096 * 2];
+        int read = mixer.Read(buf.AsSpan());
+        Assert.Equal(buf.Length, read);
+        Assert.All(buf, s => Assert.True(float.IsFinite(s)));
+        Assert.Contains(buf, s => MathF.Abs(s) > 0.05f);
+        // At 2.0x speed, 4096 output frames should advance ~8192 music frames
+        Assert.InRange(mixer.MixedMusicFrames, 7500L, 9000L);
+
+        // Also test slowed 0.75x playback
+        mixer.SeekMs(0.0);
+        mixer.PlaybackRate = 0.75;
+        Array.Clear(buf);
+        mixer.Read(buf.AsSpan());
+        Assert.All(buf, s => Assert.True(float.IsFinite(s)));
+        Assert.Contains(buf, s => MathF.Abs(s) > 0.05f);
+        Assert.InRange(mixer.MixedMusicFrames, 2600L, 3600L);
+    }
+
+    [Fact]
     public void SyncClock_LeadInToMusic_PllConvergenceAndMonotonicity()
     {
         var clock = new SyncClock();

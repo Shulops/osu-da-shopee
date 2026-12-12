@@ -98,7 +98,7 @@ public sealed class AudioEngine : IDisposable
     public bool IsHardwareActive { get; }
     public double EstimatedHardwareLatencyMs { get; }
 
-    public void ApplySettings(UserSettings settings)
+    public void ApplySettings(UserSettings settings, double localAudioOffsetMs = 0.0)
     {
         ArgumentNullException.ThrowIfNull(settings);
 
@@ -107,7 +107,10 @@ public sealed class AudioEngine : IDisposable
         Mixer.SfxVolume = settings.SfxVolume;
         Mixer.PlaybackRate = settings.PlaybackSpeed;
         Clock.PlaybackRate = settings.PlaybackSpeed;
-        Clock.GlobalAudioOffsetMs = settings.GlobalAudioOffsetMs;
+        double clampedLocal = double.IsFinite(localAudioOffsetMs)
+            ? Math.Clamp(localAudioOffsetMs, -150.0, 150.0)
+            : 0.0;
+        Clock.GlobalAudioOffsetMs = settings.GlobalAudioOffsetMs + clampedLocal;
     }
 
     public void ReloadSkinHitsounds(string? activeSkinDir, string? defaultSkinDir = null)

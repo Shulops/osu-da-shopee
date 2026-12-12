@@ -36,9 +36,10 @@ public sealed class ResultsScreen : IGameScreen
     private readonly UserSettings _settings;
     private readonly Action _onRetry;
     private readonly Action _onBackToMenu;
+    private readonly Action? _onWatchReplay;
 
     private readonly float[] _spectrumBars = new float[32];
-    private readonly bool[] _hovered = new bool[2];
+    private readonly bool[] _hovered = new bool[3];
     private double _animSec;
     private double _bgTimeSec;
     private bool _actionTriggered;
@@ -55,7 +56,8 @@ public sealed class ResultsScreen : IGameScreen
         AudioEngine audio,
         UserSettings settings,
         Action onRetry,
-        Action onBackToMenu)
+        Action onBackToMenu,
+        Action? onWatchReplay = null)
     {
         ArgumentNullException.ThrowIfNull(record);
         ArgumentNullException.ThrowIfNull(metadata);
@@ -80,6 +82,7 @@ public sealed class ResultsScreen : IGameScreen
         _settings = settings;
         _onRetry = onRetry;
         _onBackToMenu = onBackToMenu;
+        _onWatchReplay = onWatchReplay;
 
         (_w300, _w100, _w50, _) = DifficultyMetrics.HitWindowsMs(beatmap.Od);
 
@@ -158,8 +161,15 @@ public sealed class ResultsScreen : IGameScreen
 
         int screenW = Math.Max(1, Raylib.GetScreenWidth());
         int screenH = Math.Max(1, Raylib.GetScreenHeight());
-        ComputeLayout(screenW, screenH, out _, out _, out _, out Rectangle retryBtn, out Rectangle backBtn);
+        ComputeLayout(screenW, screenH, _onWatchReplay is not null, out _, out _, out _, out Rectangle replayBtn, out Rectangle retryBtn, out Rectangle backBtn);
         Vector2 mouse = Raylib.GetMousePosition();
+
+        if (_onWatchReplay is not null && ScreenUiHelper.UpdateButtonInput(replayBtn, mouse, _audio, ref _hovered[2]))
+        {
+            _actionTriggered = true;
+            _onWatchReplay();
+            return;
+        }
 
         if (ScreenUiHelper.UpdateButtonInput(retryBtn, mouse, _audio, ref _hovered[0]))
         {
@@ -188,7 +198,7 @@ public sealed class ResultsScreen : IGameScreen
         float entrance = (float)Math.Clamp(_animSec / 0.40, 0.0, 1.0);
         float eased = 1f - (1f - entrance) * (1f - entrance) * (1f - entrance);
 
-        ComputeLayout(screenW, screenH, out Rectangle panel, out Rectangle gradeRect, out Rectangle statsRect, out Rectangle retryBtn, out Rectangle backBtn);
+        ComputeLayout(screenW, screenH, _onWatchReplay is not null, out Rectangle panel, out Rectangle gradeRect, out Rectangle statsRect, out Rectangle replayBtn, out Rectangle retryBtn, out Rectangle backBtn);
 
         ScreenUiHelper.DrawGlassPanel(panel, 0.04f, theme, eased);
 
@@ -196,7 +206,7 @@ public sealed class ResultsScreen : IGameScreen
         Color diffColor = ScreenUiHelper.GetDifficultyColor(_beatmap.Difficulty, theme);
         float headerX = panel.X + 28f;
         float headerY = panel.Y + 22f;
-        float titleMaxW = panel.Width - 260f;
+        float titleMaxW = panel.Width - 380f;
         string title = _fonts.TruncateWithEllipsis(_metadata.Title, 28, titleMaxW, bold: true);
         _fonts.DrawText(title, new Vector2(headerX, headerY), 28, UiTheme.WithAlpha(theme.TextPrimary, eased), bold: true);
 
@@ -206,19 +216,50 @@ public sealed class ResultsScreen : IGameScreen
             titleMaxW);
         _fonts.DrawText(artistLine, new Vector2(headerX, headerY + 34f), 16, UiTheme.WithAlpha(theme.TextMuted, eased));
 
-        // Difficulty + Star badge on top-right of panel
-        string badgeText = $"{ScreenUiHelper.GetDifficultyDisplayName(_beatmap.Difficulty)}  ·  ★ {_beatmap.StarRating:F2}";
-        Vector2 badgeSize = _fonts.MeasureText(badgeText, 15, bold: true);
-        float badgeW = badgeSize.X + 26f;
+        // Difficulty + Star badge + PP + Mods pills on top-right of panel
+        string badgeText = $"{_beatmap.DisplayDifficultyName}  ·  ★ {_beatmap.StarRating:F2}";
+        Vector2 badgeSize = _fonts.MeasureText(badgeText, 14, bold: true);
+        float badgeW = badgeSize.X + 24f;
         Rectangle badgeRect = new(panel.X + panel.Width - 28f - badgeW, headerY + 6f, badgeW, 34f);
         Raylib.DrawRectangleRounded(badgeRect, 0.45f, 8, UiTheme.WithAlpha(diffColor, (theme.IsLightMode ? 0.14f : 0.22f) * eased));
         Raylib.DrawRectangleRoundedLinesEx(badgeRect, 0.45f, 8, 1.4f, UiTheme.WithAlpha(diffColor, 0.85f * eased));
         _fonts.DrawTextCentered(
             badgeText,
             new Vector2(badgeRect.X + badgeRect.Width * 0.5f, badgeRect.Y + badgeRect.Height * 0.5f),
-            15,
+            14,
             UiTheme.WithAlpha(theme.IsLightMode ? theme.TextPrimary : diffColor, eased),
             bold: true);
+
+        string ppText = $"{_record.Pp:F0} pp";
+        Vector2 ppSize = _fonts.MeasureText(ppText, 14, bold: true);
+        float ppW = ppSize.X + 22f;
+        Rectangle ppRect = new(badgeRect.X - ppW - 10f, headerY + 6f, ppW, 34f);
+        Color ppCol = theme.PrimaryAccent;
+        Raylib.DrawRectangleRounded(ppRect, 0.45f, 8, UiTheme.WithAlpha(ppCol, (theme.IsLightMode ? 0.14f : 0.22f) * eased));
+        Raylib.DrawRectangleRoundedLinesEx(ppRect, 0.45f, 8, 1.3f, UiTheme.WithAlpha(ppCol, 0.85f * eased));
+        _fonts.DrawTextCentered(
+            ppText,
+            new Vector2(ppRect.X + ppRect.Width * 0.5f, ppRect.Y + ppRect.Height * 0.5f),
+            14,
+            UiTheme.WithAlpha(theme.IsLightMode ? theme.TextPrimary : ppCol, eased),
+            bold: true);
+
+        if (!string.IsNullOrWhiteSpace(_record.ModsLabel))
+        {
+            string modsText = _record.ModsLabel;
+            Vector2 modSize = _fonts.MeasureText(modsText, 13, bold: true);
+            float modW = modSize.X + 20f;
+            Rectangle modRect = new(ppRect.X - modW - 10f, headerY + 7f, modW, 32f);
+            Color modCol = theme.SecondaryAccent;
+            Raylib.DrawRectangleRounded(modRect, 0.45f, 8, UiTheme.WithAlpha(modCol, (theme.IsLightMode ? 0.14f : 0.22f) * eased));
+            Raylib.DrawRectangleRoundedLinesEx(modRect, 0.45f, 8, 1.2f, UiTheme.WithAlpha(modCol, 0.82f * eased));
+            _fonts.DrawTextCentered(
+                modsText,
+                new Vector2(modRect.X + modRect.Width * 0.5f, modRect.Y + modRect.Height * 0.5f),
+                13,
+                UiTheme.WithAlpha(theme.IsLightMode ? theme.TextPrimary : modCol, eased),
+                bold: true);
+        }
 
         // Left Card: Grade Emblem + Accuracy + Max Combo
         DrawGradeSection(gradeRect, theme, eased);
@@ -227,6 +268,10 @@ public sealed class ResultsScreen : IGameScreen
         DrawStatsSection(statsRect, theme, eased);
 
         // Action Buttons
+        if (_onWatchReplay is not null)
+        {
+            ScreenUiHelper.DrawButtonVisual(replayBtn, "Assistir Replay", _fonts, theme, _hovered[2], isPrimary: false, isDanger: false, alpha: eased);
+        }
         ScreenUiHelper.DrawButtonVisual(retryBtn, "Jogar Novamente", _fonts, theme, _hovered[0], isPrimary: true, isDanger: false, alpha: eased);
         ScreenUiHelper.DrawButtonVisual(backBtn, "Voltar às Músicas", _fonts, theme, _hovered[1], isPrimary: false, isDanger: false, alpha: eased);
     }
@@ -552,9 +597,11 @@ public sealed class ResultsScreen : IGameScreen
     private static void ComputeLayout(
         int screenW,
         int screenH,
+        bool hasReplayButton,
         out Rectangle panel,
         out Rectangle gradeRect,
         out Rectangle statsRect,
+        out Rectangle replayBtn,
         out Rectangle retryBtn,
         out Rectangle backBtn)
     {
@@ -574,10 +621,12 @@ public sealed class ResultsScreen : IGameScreen
         gradeRect = new Rectangle(contentX, contentY, leftW, contentH);
         statsRect = new Rectangle(contentX + leftW + colGap, contentY, contentW - leftW - colGap, contentH);
 
-        float btnW = 220f;
+        float btnW = hasReplayButton ? 196f : 220f;
         float btnH = 48f;
         float btnY = panelY + panelH - btnH - 22f;
-        retryBtn = new Rectangle(panelX + panelW - 28f - btnW * 2f - 16f, btnY, btnW, btnH);
+        float gap = 14f;
         backBtn = new Rectangle(panelX + panelW - 28f - btnW, btnY, btnW, btnH);
+        retryBtn = new Rectangle(backBtn.X - gap - btnW, btnY, btnW, btnH);
+        replayBtn = new Rectangle(retryBtn.X - gap - btnW, btnY, btnW, btnH);
     }
 }

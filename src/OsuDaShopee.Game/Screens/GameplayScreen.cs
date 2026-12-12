@@ -19,6 +19,9 @@ public sealed class GameplayContext
     public required int SampleRate { get; init; }
     public Texture2D? BlurredBackgroundTexture { get; init; }
     public Action<PlayScoreRecord>? OnCompleted { get; init; }
+    public Action<ReplayData>? OnReplayRecorded { get; init; }
+    public Action<ReplayData>? OnWatchReplay { get; init; }
+    public ReplayData? ReplayToPlay { get; init; }
     public Action? OnExitToMenu { get; init; }
     public Action? OnOpenSettings { get; init; }
 }
@@ -69,11 +72,24 @@ public sealed class GameplayScreen : IGameScreen
     private readonly FlyingMissXPool _flyingMisses = new();
     private readonly float[] _spectrumBars = new float[32];
 
+    private readonly Beatmap _playableBeatmap;
+    private readonly GameplayMods _activeMods;
+    private readonly bool _noFailEnabled;
+    private readonly bool _isReplayPlayback;
+    private readonly bool _isHidden;
+    private readonly bool _isFlashlight;
+    private readonly bool _isRelax;
+    private readonly bool _isAutopilot;
+    private readonly string _activeModsBadge;
     private readonly float _circleRadius;
     private readonly double _playbackRate;
     private readonly bool _autoplayEnabled;
     private readonly AutoplayController? _autoplay;
-    private Vector2 _autoplayCursorScreenPos;
+    private readonly ReplayPlayer? _replayPlayer;
+    private readonly ReplayRecorder? _replayRecorder;
+    private Vector2 _activeCursorScreenPos;
+    private bool _anyInputDown;
+    private int _lastRelaxAutoHitIndex = -1;
     private double _preemptMs;
     private double _fadeInMs;
     private float _appliedArOverride = -1f;
@@ -173,17 +189,32 @@ public sealed class GameplayScreen : IGameScreen
         _pauseOverlay = new PauseOverlay(themes, fonts, audio, settings);
         _failOverlay = new FailOverlay(themes, fonts, audio);
 
-        _sortedObjects = SortObjectsStable(context.Beatmap.Objects);
+        _isReplayPlayback = context.ReplayToPlay is not null;
+        _activeMods = ModHelper.Normalize(_isReplayPlayback ? context.ReplayToPlay!.Mods : settings.ActiveMods);
+        _noFailEnabled = _isReplayPlayback ? context.ReplayToPlay!.NoFailEnabled : settings.NoFailEnabled;
+        double rawSpeed = _isReplayPlayback ? context.ReplayToPlay!.PlaybackSpeed : settings.PlaybackSpeed;
+        _playbackRate = double.IsFinite(rawSpeed) ? Math.Clamp(rawSpeed, 0.50, 4.00) : 1.0;
+        _autoplayEnabled = !_isReplayPlayback && settings.AutoplayEnabled;
+        _isHidden = (_activeMods & GameplayMods.Hidden) != 0;
+        _isFlashlight = (_activeMods & GameplayMods.Flashlight) != 0;
+        _isRelax = !_isReplayPlayback && !_autoplayEnabled && (_activeMods & GameplayMods.Relax) != 0;
+        _isAutopilot = !_isReplayPlayback && !_autoplayEnabled && (_activeMods & GameplayMods.Autopilot) != 0;
+        _activeModsBadge = ModHelper.FormatBadgeString(_activeMods, _noFailEnabled, _autoplayEnabled, 1.0);
+
+        _playableBeatmap = ModHelper.PreparePlayableBeatmap(context.Beatmap, _activeMods);
+        _sortedObjects = SortObjectsStable(_playableBeatmap.Objects);
         _wasCompleted = new bool[_sortedObjects.Length];
         _sliderFollowScales = new float[_sortedObjects.Length];
         Array.Fill(_sliderFollowScales, 1.0f);
 
-        _playbackRate = double.IsFinite(settings.PlaybackSpeed) ? Math.Clamp(settings.PlaybackSpeed, 0.50, 4.00) : 1.0;
-        _autoplayEnabled = settings.AutoplayEnabled;
-        _autoplay = _autoplayEnabled ? new AutoplayController(context.Beatmap) : null;
-        _circleRadius = DifficultyMetrics.CircleRadiusOsuPx(context.Beatmap.Cs);
+        _autoplay = (_autoplayEnabled || _isAutopilot) ? new AutoplayController(_playableBeatmap) : null;
+        _replayPlayer = _isReplayPlayback ? new ReplayPlayer(context.ReplayToPlay!) : null;
+        _replayRecorder = (!_isReplayPlayback && !_autoplayEnabled)
+            ? new ReplayRecorder()
+            : null;
+        _circleRadius = DifficultyMetrics.CircleRadiusOsuPx(_playableBeatmap.Cs);
         SyncApproachRate();
-        (double bw300, double bw100, double bw50, _) = DifficultyMetrics.HitWindowsMs(context.Beatmap.Od);
+        (double bw300, double bw100, double bw50, _) = DifficultyMetrics.HitWindowsMs(_playableBeatmap.Od);
         _w300 = _playbackRate > 1.50 ? Math.Max(bw300, 22.0 * _playbackRate) : bw300;
         _w100 = _playbackRate > 1.50 ? Math.Max(bw100, 56.0 * _playbackRate) : bw100;
         _w50 = _playbackRate > 1.50 ? Math.Max(bw50, 96.0 * _playbackRate) : bw50;
@@ -198,7 +229,7 @@ public sealed class GameplayScreen : IGameScreen
         }
         _mapEndMs = Math.Max(maxObjEnd, context.Metadata.DurationMs);
 
-        _session = new GameplaySession(context.Beatmap, settings.NoFailEnabled, _playbackRate);
+        _session = new GameplaySession(_playableBeatmap, _noFailEnabled, _playbackRate, _activeMods, _autoplayEnabled);
         _playfield = PlayfieldTransform.Create(1280f, 720f);
     }
 
@@ -231,7 +262,7 @@ public sealed class GameplayScreen : IGameScreen
         int screenH = Math.Max(1, Raylib.GetScreenHeight());
         EnsureViewportAndThemeSynced(screenW, screenH);
 
-        _audio.ApplySettings(_settings);
+        ApplyEffectiveAudioSettings();
         SyncApproachRate();
 
         if (_isFailed)
@@ -289,10 +320,24 @@ public sealed class GameplayScreen : IGameScreen
         }
 
         GameplayInputState input;
-        if (_autoplayEnabled && _autoplay is not null)
+        if (_isReplayPlayback && _replayPlayer is not null)
+        {
+            input = _replayPlayer.Sample(currentTimeMs);
+            _activeCursorScreenPos = _playfield.PlayfieldToScreen(input.CursorPlayfieldPos);
+            _input.SampleFromRawState(
+                input.CursorPlayfieldPos,
+                _replayPlayer.Key1Down,
+                _replayPlayer.Key2Down,
+                _replayPlayer.Mouse1Down,
+                _replayPlayer.Mouse2Down,
+                true);
+            _anyInputDown = _replayPlayer.Key1Down || _replayPlayer.Key2Down || _replayPlayer.Mouse1Down || _replayPlayer.Mouse2Down;
+            _cursorTrail.Push(_activeCursorScreenPos, _bgTimeSec);
+        }
+        else if (_autoplayEnabled && _autoplay is not null)
         {
             input = _autoplay.Sample(currentTimeMs, _session.ObjectStates);
-            _autoplayCursorScreenPos = _playfield.PlayfieldToScreen(input.CursorPlayfieldPos);
+            _activeCursorScreenPos = _playfield.PlayfieldToScreen(input.CursorPlayfieldPos);
             _input.SampleFromRawState(
                 input.CursorPlayfieldPos,
                 _autoplay.LastKey1Down,
@@ -300,12 +345,40 @@ public sealed class GameplayScreen : IGameScreen
                 false,
                 false,
                 true);
-            _cursorTrail.Push(_autoplayCursorScreenPos, _bgTimeSec);
+            _anyInputDown = _autoplay.LastKey1Down || _autoplay.LastKey2Down;
+            _cursorTrail.Push(_activeCursorScreenPos, _bgTimeSec);
         }
         else
         {
-            input = _input.SampleGameplayInput(_settings, _playfield, screenW, screenH);
-            _cursorTrail.Push(_input.VirtualCursorScreenPos, _bgTimeSec);
+            GameplayInputState playerInput = _input.SampleGameplayInput(_settings, _playfield, screenW, screenH);
+            if (_isAutopilot && _autoplay is not null)
+            {
+                GameplayInputState ap = _autoplay.Sample(currentTimeMs, _session.ObjectStates);
+                input = new GameplayInputState(ap.CursorPlayfieldPos, playerInput.PressEventsThisFrame, playerInput.AnyHoldActive);
+                _activeCursorScreenPos = _playfield.PlayfieldToScreen(ap.CursorPlayfieldPos);
+            }
+            else if (_isRelax)
+            {
+                input = ComputeRelaxInput(currentTimeMs, playerInput.CursorPlayfieldPos);
+                _activeCursorScreenPos = _input.VirtualCursorScreenPos;
+            }
+            else
+            {
+                input = playerInput;
+                _activeCursorScreenPos = _input.VirtualCursorScreenPos;
+            }
+
+            _anyInputDown = input.AnyHoldActive || input.PressEventsThisFrame > 0;
+            _cursorTrail.Push(_activeCursorScreenPos, _bgTimeSec);
+
+            if (_replayRecorder is not null && !_session.IsFinished)
+            {
+                bool k1 = _input.GetChannel(InputChannelId.Key1).IsDown || (_isRelax && input.AnyHoldActive);
+                bool k2 = _input.GetChannel(InputChannelId.Key2).IsDown;
+                bool m1 = _input.GetChannel(InputChannelId.MouseLeft).IsDown;
+                bool m2 = _input.GetChannel(InputChannelId.MouseRight).IsDown;
+                _replayRecorder.Record(currentTimeMs, input.CursorPlayfieldPos, k1, k2, m1, m2);
+            }
         }
 
         if (!_session.IsFinished)
@@ -353,6 +426,9 @@ public sealed class GameplayScreen : IGameScreen
 
         double tMs = _audio.Clock.CurrentTimeMs;
 
+        // 1.5. Follow Points connecting consecutive notes in the same combo
+        RenderFollowPoints(tMs, theme);
+
         // 2. Hit Objects in reverse start-time order so earliest/next object is always on top!
         for (int i = _sortedObjects.Length - 1; i >= 0; i--)
         {
@@ -376,7 +452,7 @@ public sealed class GameplayScreen : IGameScreen
                 continue;
 
             if (obj is HitCircle circle)
-                RenderHitCircle(circle, state, tMs, fadeAlpha, theme);
+                RenderHitCircle(i, circle, state, tMs, fadeAlpha, theme);
             else if (obj is Slider slider)
                 RenderSlider(i, slider, state, tMs, fadeAlpha, theme);
         }
@@ -385,6 +461,10 @@ public sealed class GameplayScreen : IGameScreen
         RenderParticles(theme);
         RenderJudgmentPopups(theme);
         _flyingMisses.Render(theme.IsLightMode);
+
+        // 3.5. Flashlight (FL) dark radial spotlight centered on active cursor
+        if (_isFlashlight && !_isPaused && !_isFailed)
+            RenderFlashlightOverlay(_activeCursorScreenPos, screenW, screenH);
 
         // 4. Edge-pinned modern HUD (no playfield borders!)
         RenderHud(tMs, theme, screenW, screenH);
@@ -399,21 +479,14 @@ public sealed class GameplayScreen : IGameScreen
         // 6. Custom gameplay cursor (when not paused/failed) or modal overlays
         if (!_isPaused && !_isFailed)
         {
-            bool anyDown = _autoplayEnabled
-                ? (_autoplay?.LastKey1Down == true || _autoplay?.LastKey2Down == true)
-                : (_input.GetChannel((InputChannelId)0).IsDown
-                    || _input.GetChannel((InputChannelId)1).IsDown
-                    || _input.GetChannel((InputChannelId)2).IsDown
-                    || _input.GetChannel((InputChannelId)3).IsDown);
-            Vector2 cursorPos = _autoplayEnabled ? _autoplayCursorScreenPos : _input.VirtualCursorScreenPos;
             _cursorTrail.Draw(
-                cursorPos,
+                _activeCursorScreenPos,
                 _bgTimeSec,
                 _settings.CursorSize,
                 _settings.CursorTrailEnabled,
                 theme,
                 _skin,
-                anyDown);
+                _anyInputDown);
         }
         else if (_isPaused)
         {
@@ -427,7 +500,7 @@ public sealed class GameplayScreen : IGameScreen
 
     private void RestartTrack()
     {
-        _session = new GameplaySession(_context.Beatmap, _settings.NoFailEnabled, _playbackRate);
+        _session = new GameplaySession(_playableBeatmap, _noFailEnabled, _playbackRate, _activeMods, _autoplayEnabled);
         _hitEvents.Clear();
         Array.Clear(_wasCompleted);
         Array.Fill(_sliderFollowScales, 1.0f);
@@ -439,6 +512,7 @@ public sealed class GameplayScreen : IGameScreen
         _popupCursor = 0;
         _errorTickCursor = 0;
         _smoothedErrorMeanMs = 0f;
+        _lastRelaxAutoHitIndex = -1;
 
         _isPaused = false;
         _isFailed = false;
@@ -469,12 +543,15 @@ public sealed class GameplayScreen : IGameScreen
         _cursorTrail.Reset();
         _flyingMisses.Clear();
         _autoplay?.Reset();
-        _autoplayCursorScreenPos = _playfield.PlayfieldToScreen(new Vector2(256f, 192f));
+        _replayPlayer?.Reset();
+        _replayRecorder?.Reset();
+        _activeCursorScreenPos = _playfield.PlayfieldToScreen(new Vector2(256f, 192f));
+        _anyInputDown = false;
         _input.Reset();
         Vector2 startPos = _input.IsInGameplayMode ? _input.VirtualCursorScreenPos : Raylib.GetMousePosition();
         _input.EnterGameplay(_settings, startPos);
 
-        _audio.ApplySettings(_settings);
+        ApplyEffectiveAudioSettings();
         SyncApproachRate();
         _audio.StartGameplayTrack(_context.StereoPcm, _context.SampleRate, LeadInStartMs);
     }
@@ -528,13 +605,55 @@ public sealed class GameplayScreen : IGameScreen
         _input.ExitGameplay();
 
         PlayScoreRecord record = _session.BuildScoreRecord();
-        if (!_autoplayEnabled)
+        ReplayData? replayForWatch = _context.ReplayToPlay;
+        if (_replayRecorder is not null)
+        {
+            replayForWatch = _replayRecorder.BuildReplay(
+                _playableBeatmap.Id,
+                _context.Metadata.SongId,
+                _activeMods,
+                _noFailEnabled,
+                (float)_playbackRate,
+                record);
+            _context.OnReplayRecorded?.Invoke(replayForWatch);
+        }
+
+        if (!_isReplayPlayback && !ModHelper.IsUnranked(_activeMods, _autoplayEnabled))
             _context.OnCompleted?.Invoke(record);
+
+        Action? watchReplayAction = replayForWatch is not null && replayForWatch.Frames.Count > 0
+            ? () =>
+            {
+                if (_context.OnWatchReplay is not null)
+                {
+                    _context.OnWatchReplay(replayForWatch);
+                }
+                else
+                {
+                    var replayCtx = new GameplayContext
+                    {
+                        Metadata = _context.Metadata,
+                        Beatmap = _context.Beatmap,
+                        StereoPcm = _context.StereoPcm,
+                        SampleRate = _context.SampleRate,
+                        BlurredBackgroundTexture = _context.BlurredBackgroundTexture,
+                        OnCompleted = _context.OnCompleted,
+                        OnReplayRecorded = _context.OnReplayRecorded,
+                        OnWatchReplay = _context.OnWatchReplay,
+                        ReplayToPlay = replayForWatch,
+                        OnExitToMenu = _context.OnExitToMenu,
+                        OnOpenSettings = _context.OnOpenSettings
+                    };
+                    _screens.TransitionTo(new GameplayScreen(
+                        replayCtx, _audio, _settings, _themes, _shaders, _fonts, _sliders, _cursorTrail, _input, _screens, _skin));
+                }
+            }
+            : null;
 
         var results = new ResultsScreen(
             record,
             _context.Metadata,
-            _context.Beatmap,
+            _playableBeatmap,
             _session.HitErrorsMs,
             _context.BlurredBackgroundTexture,
             _themes,
@@ -544,7 +663,8 @@ public sealed class GameplayScreen : IGameScreen
             _settings,
             onRetry: () => _screens.TransitionTo(new GameplayScreen(
                 _context, _audio, _settings, _themes, _shaders, _fonts, _sliders, _cursorTrail, _input, _screens, _skin)),
-            onBackToMenu: () => _context.OnExitToMenu?.Invoke());
+            onBackToMenu: () => _context.OnExitToMenu?.Invoke(),
+            onWatchReplay: watchReplayAction);
 
         _screens.TransitionTo(results);
     }
@@ -802,7 +922,7 @@ public sealed class GameplayScreen : IGameScreen
         _ = currentTimeMs;
     }
 
-    private void RenderHitCircle(HitCircle circle, ObjectRuntimeState state, double tMs, float fadeAlpha, UiTheme theme)
+    private void RenderHitCircle(int index, HitCircle circle, ObjectRuntimeState state, double tMs, float fadeAlpha, UiTheme theme)
     {
         float shakeOsu = ComputeShakeOffsetOsu(state, tMs);
         float hitScale = 1f;
@@ -829,7 +949,7 @@ public sealed class GameplayScreen : IGameScreen
             fadeAlpha,
             theme);
 
-        if (!state.IsCompleted && tMs <= circle.StartTimeMs + _w50)
+        if (!state.IsCompleted && tMs <= circle.StartTimeMs + _w50 && (!_isHidden || index == 0))
             DrawApproachCircle(screenPos, circle.StartTimeMs, tMs, comboColor, fadeAlpha, theme);
     }
 
@@ -843,8 +963,11 @@ public sealed class GameplayScreen : IGameScreen
         Color bodyColor = _skin is not null ? _skin.GetSliderBodyColor(comboColor) : comboColor;
         Color? borderOverride = _skin?.GetSliderBorderOverride();
 
-        // SliderRenderer builds an offscreen FBO on cache miss; called directly on backbuffer outside BeginShaderMode.
-        _sliders.DrawSlider(slider, curve, _playfield, _circleRadius, bodyColor, theme, fadeAlpha, borderOverride);
+        // SliderRenderer builds an offscreen FBO on cache miss; snaking animates during initial fade-in.
+        float snake01 = state.IsCompleted
+            ? 1f
+            : (float)Math.Clamp((tMs - (slider.StartTimeMs - _preemptMs)) / Math.Max(1.0, _fadeInMs * 0.85), 0.0, 1.0);
+        _sliders.DrawSlider(slider, curve, _playfield, _circleRadius, bodyColor, theme, fadeAlpha, borderOverride, snake01);
 
         double totalDuration = Math.Max(1.0, slider.EndTimeMs - slider.StartTimeMs);
         int repeats = Math.Max(1, slider.Repeats);
@@ -904,7 +1027,7 @@ public sealed class GameplayScreen : IGameScreen
             float headRadius = _playfield.ScaleLength(_circleRadius);
             DrawHitCircleWithNumber(headScreen, headRadius, comboColor, slider.ComboNumber, drawNumber: true, fadeAlpha, theme);
 
-            if (tMs <= slider.StartTimeMs + _w50)
+            if (tMs <= slider.StartTimeMs + _w50 && (!_isHidden || index == 0))
                 DrawApproachCircle(headScreen, slider.StartTimeMs, tMs, comboColor, fadeAlpha, theme);
         }
 
@@ -1383,6 +1506,12 @@ public sealed class GameplayScreen : IGameScreen
             1.15f,
             lowHp ? UiTheme.WithAlpha(new Color(244, 63, 94, 255), 0.9f) : UiTheme.WithAlpha(theme.PanelBorder, 0.72f));
 
+        if ((_activeMods & GameplayMods.Easy) != 0)
+        {
+            string livesText = $"EZ VIDAS x{_session.RemainingExtraLives + 1}";
+            _fonts.DrawText(livesText, new Vector2(hpX + hpBarW + 12f, sleekHpY - 1f), 13, theme.SecondaryAccent, bold: true);
+        }
+
         // 2. Top-Right: Crisp Tabular Score, Accuracy & Circular Song Progress Ring
         float rightMargin = 24f;
         long scoreRounded = (long)Math.Round(_displayedScore);
@@ -1429,7 +1558,24 @@ public sealed class GameplayScreen : IGameScreen
         _fonts.DrawTextRight(_cachedTimeStr, new Vector2(screenW - rightMargin, 96f), 13, theme.TextMuted, bold: true);
 
         float badgeY = 118f;
-        if (_autoplayEnabled)
+        if (_isReplayPlayback)
+        {
+            const string replayText = "REPLAY";
+            Vector2 repSize = _fonts.MeasureText(replayText, 12, bold: true);
+            float repPillW = repSize.X + 20f;
+            Rectangle repPill = new(screenW - rightMargin - repPillW, badgeY, repPillW, 24f);
+            Color repCol = new(0xFF, 0xCC, 0x22, 255);
+            Raylib.DrawRectangleRounded(repPill, 0.48f, 6, UiTheme.WithAlpha(repCol, theme.IsLightMode ? 0.18f : 0.30f));
+            Raylib.DrawRectangleRoundedLinesEx(repPill, 0.48f, 6, 1.2f, UiTheme.WithAlpha(repCol, 0.90f));
+            _fonts.DrawTextCentered(
+                replayText,
+                new Vector2(repPill.X + repPill.Width * 0.5f, repPill.Y + repPill.Height * 0.5f),
+                12,
+                theme.IsLightMode ? theme.TextPrimary : Color.White,
+                bold: true);
+            badgeY += 30f;
+        }
+        else if (_autoplayEnabled)
         {
             const string autoText = "AUTOPLAY";
             Vector2 autoSize = _fonts.MeasureText(autoText, 12, bold: true);
@@ -1441,6 +1587,23 @@ public sealed class GameplayScreen : IGameScreen
             _fonts.DrawTextCentered(
                 autoText,
                 new Vector2(autoPill.X + autoPill.Width * 0.5f, autoPill.Y + autoPill.Height * 0.5f),
+                12,
+                theme.IsLightMode ? theme.TextPrimary : Color.White,
+                bold: true);
+            badgeY += 30f;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_activeModsBadge) && !_autoplayEnabled)
+        {
+            Vector2 modSize = _fonts.MeasureText(_activeModsBadge, 12, bold: true);
+            float modPillW = modSize.X + 18f;
+            Rectangle modPill = new(screenW - rightMargin - modPillW, badgeY, modPillW, 24f);
+            Color modCol = theme.PrimaryAccent;
+            Raylib.DrawRectangleRounded(modPill, 0.48f, 6, UiTheme.WithAlpha(modCol, theme.IsLightMode ? 0.16f : 0.28f));
+            Raylib.DrawRectangleRoundedLinesEx(modPill, 0.48f, 6, 1.15f, UiTheme.WithAlpha(modCol, 0.88f));
+            _fonts.DrawTextCentered(
+                _activeModsBadge,
+                new Vector2(modPill.X + modPill.Width * 0.5f, modPill.Y + modPill.Height * 0.5f),
                 12,
                 theme.IsLightMode ? theme.TextPrimary : Color.White,
                 bold: true);
@@ -1634,7 +1797,8 @@ public sealed class GameplayScreen : IGameScreen
     private void SkipIntroTo(double targetMs)
     {
         _introSkipped = true;
-        double offset = double.IsFinite(_settings.GlobalAudioOffsetMs) ? _settings.GlobalAudioOffsetMs : 0.0;
+        double offset = (double.IsFinite(_settings.GlobalAudioOffsetMs) ? _settings.GlobalAudioOffsetMs : 0.0)
+            + (double.IsFinite(_context.Metadata.LocalAudioOffsetMs) ? Math.Clamp(_context.Metadata.LocalAudioOffsetMs, -150.0, 150.0) : 0.0);
         double audioTargetMs = Math.Max(0.0, targetMs - offset);
         _audio.Mixer.SeekMs(audioTargetMs);
         _audio.Mixer.Play();
@@ -1650,7 +1814,7 @@ public sealed class GameplayScreen : IGameScreen
         float pulse = 0.5f + 0.5f * MathF.Sin((float)_bgTimeSec * 6.5f);
         Rectangle rect = new(screenW - btnW - 28f, screenH - btnH - 42f, btnW, btnH);
 
-        Vector2 cursorScreen = _autoplayEnabled ? _autoplayCursorScreenPos : _input.VirtualCursorScreenPos;
+        Vector2 cursorScreen = _activeCursorScreenPos;
         bool hovered = UiPrimitives.CheckPointInParallelogram(cursorScreen, rect, 14f);
         bool clicked = hovered && Raylib.IsMouseButtonPressed(MouseButton.Left);
 
@@ -1705,7 +1869,154 @@ public sealed class GameplayScreen : IGameScreen
         if (state.IsCompleted)
             return 1f - (float)Math.Clamp((tMs - state.CompletedTimeMs) / HitFadeOutMs, 0.0, 1.0);
 
-        return (float)Math.Clamp((tMs - (startTimeMs - _preemptMs)) / Math.Max(1.0, _fadeInMs), 0.0, 1.0);
+        float fadeIn = (float)Math.Clamp((tMs - (startTimeMs - _preemptMs)) / Math.Max(1.0, _fadeInMs), 0.0, 1.0);
+        if (!_isHidden)
+            return fadeIn;
+
+        double hdFadeStart = startTimeMs - 0.60 * _preemptMs;
+        double hdFadeEnd = startTimeMs - 0.30 * _preemptMs;
+        if (tMs <= hdFadeStart)
+            return fadeIn;
+
+        float hdFadeOut = 1f - (float)Math.Clamp((tMs - hdFadeStart) / Math.Max(1.0, hdFadeEnd - hdFadeStart), 0.0, 1.0);
+        return MathF.Min(fadeIn, hdFadeOut);
+    }
+
+    private void ApplyEffectiveAudioSettings()
+    {
+        _audio.ApplySettings(_settings, _context.Metadata.LocalAudioOffsetMs);
+        if (_isReplayPlayback)
+        {
+            _audio.Mixer.PlaybackRate = _playbackRate;
+            _audio.Clock.PlaybackRate = _playbackRate;
+        }
+    }
+
+    private GameplayInputState ComputeRelaxInput(double currentTimeMs, Vector2 cursorOsu)
+    {
+        int presses = 0;
+        bool hold = false;
+        float hitRadiusSq = _circleRadius * _circleRadius * 1.12f;
+        double triggerWindow = Math.Max(16.0, _w300 * 0.80);
+
+        for (int i = 0; i < _sortedObjects.Length; i++)
+        {
+            ObjectRuntimeState st = _session.ObjectStates[i];
+            if (st.IsCompleted)
+                continue;
+
+            HitObject obj = _sortedObjects[i];
+            if (obj is Spinner sp)
+            {
+                if (currentTimeMs >= sp.StartTimeMs && currentTimeMs <= sp.EndTimeMs)
+                    hold = true;
+                continue;
+            }
+
+            if (obj is Slider sl && (st.IsHeadHit || currentTimeMs >= sl.StartTimeMs) && currentTimeMs <= sl.EndTimeMs)
+            {
+                hold = true;
+            }
+
+            if (i != _lastRelaxAutoHitIndex &&
+                (!st.IsHeadHit || obj is HitCircle) &&
+                Math.Abs(currentTimeMs - obj.StartTimeMs) <= triggerWindow)
+            {
+                if (Vector2.DistanceSquared(cursorOsu, obj.Position) <= hitRadiusSq)
+                {
+                    presses = 1;
+                    hold = true;
+                    _lastRelaxAutoHitIndex = i;
+                    break;
+                }
+            }
+        }
+
+        return new GameplayInputState(cursorOsu, presses, hold);
+    }
+
+    private void RenderFollowPoints(double tMs, UiTheme theme)
+    {
+        if (_sortedObjects.Length < 2)
+            return;
+
+        Color dotColor = theme.IsLightMode ? theme.TextMuted : Color.White;
+        for (int i = 1; i < _sortedObjects.Length; i++)
+        {
+            HitObject next = _sortedObjects[i];
+            if (next.NewCombo || next is Spinner)
+                continue;
+
+            HitObject prev = _sortedObjects[i - 1];
+            if (prev is Spinner)
+                continue;
+
+            double prevEnd = prev is Slider ? prev.EndTimeMs : prev.StartTimeMs;
+            double gapMs = next.StartTimeMs - prevEnd;
+            if (gapMs <= 20.0 || gapMs > 2400.0)
+                continue;
+
+            if (tMs < next.StartTimeMs - _preemptMs || tMs > next.StartTimeMs)
+                continue;
+
+            Vector2 startOsu = prev is Slider && _session.ObjectStates[i - 1].Curve is SliderCurve prevCurve
+                ? prevCurve.PositionAtProgress((prev is Slider sl && (sl.Repeats & 1) == 0) ? 0.0 : 1.0)
+                : prev.Position;
+            Vector2 endOsu = next.Position;
+            Vector2 deltaOsu = endOsu - startOsu;
+            float distOsu = deltaOsu.Length();
+            if (distOsu < _circleRadius * 2.1f)
+                continue;
+
+            Vector2 startScreen = _playfield.PlayfieldToScreen(startOsu);
+            Vector2 endScreen = _playfield.PlayfieldToScreen(endOsu);
+            float spacingOsu = 32f;
+            int dotCount = Math.Clamp((int)MathF.Floor((distOsu - _circleRadius * 1.6f) / spacingOsu), 1, 14);
+            float dotRadius = MathF.Max(2.2f, _playfield.ScaleLength(3.0f));
+
+            for (int d = 1; d <= dotCount; d++)
+            {
+                float frac = (float)d / (dotCount + 1);
+                double dotFadeInTime = prevEnd + frac * gapMs - _preemptMs * 0.72;
+                double dotFadeOutTime = prevEnd + frac * gapMs;
+                float alphaIn = (float)Math.Clamp((tMs - dotFadeInTime) / 140.0, 0.0, 1.0);
+                float alphaOut = 1f - (float)Math.Clamp((tMs - (dotFadeOutTime - 110.0)) / 130.0, 0.0, 1.0);
+                float a = MathF.Min(alphaIn, alphaOut) * 0.42f;
+                if (a <= 0.01f)
+                    continue;
+
+                Vector2 p = Vector2.Lerp(startScreen, endScreen, frac);
+                Raylib.DrawCircleV(p, dotRadius, UiTheme.WithAlpha(dotColor, a));
+            }
+        }
+    }
+
+    private void RenderFlashlightOverlay(Vector2 cursorScreen, int screenW, int screenH)
+    {
+        float radiusFactor = _session.Combo >= 200 ? 0.72f : (_session.Combo >= 100 ? 0.85f : 1.0f);
+        float innerRadius = _playfield.ScaleLength(132f) * radiusFactor;
+        float outerRadius = innerRadius * 1.55f;
+
+        Color clearCenter = new((byte)0, (byte)0, (byte)0, (byte)0);
+        Color darkEdge = new((byte)4, (byte)4, (byte)8, (byte)252);
+        Raylib.DrawCircleGradient(cursorScreen, outerRadius, clearCenter, darkEdge);
+
+        int left = Math.Clamp((int)MathF.Floor(cursorScreen.X - outerRadius), 0, screenW);
+        int right = Math.Clamp((int)MathF.Ceiling(cursorScreen.X + outerRadius), 0, screenW);
+        int top = Math.Clamp((int)MathF.Floor(cursorScreen.Y - outerRadius), 0, screenH);
+        int bottom = Math.Clamp((int)MathF.Ceiling(cursorScreen.Y + outerRadius), 0, screenH);
+
+        if (top > 0)
+            Raylib.DrawRectangle(0, 0, screenW, top, darkEdge);
+        if (bottom < screenH)
+            Raylib.DrawRectangle(0, bottom, screenW, screenH - bottom, darkEdge);
+        if (left > 0)
+            Raylib.DrawRectangle(0, top, left, Math.Max(0, bottom - top), darkEdge);
+        if (right < screenW)
+            Raylib.DrawRectangle(right, top, screenW - right, Math.Max(0, bottom - top), darkEdge);
+
+        // Fill corner triangles outside circle within bounding box
+        Raylib.DrawRing(cursorScreen, outerRadius - 2f, outerRadius * 1.48f, 0f, 360f, 48, darkEdge);
     }
 
     private static float ComputeShakeOffsetOsu(ObjectRuntimeState state, double tMs)
@@ -1788,7 +2099,7 @@ public sealed class GameplayScreen : IGameScreen
             return;
 
         _appliedArOverride = overrideAr;
-        float effectiveAr = _settings.ResolveEffectiveAr(_context.Beatmap.Ar);
+        float effectiveAr = _settings.ResolveEffectiveAr(_playableBeatmap.Ar);
         double basePreempt = DifficultyMetrics.PreemptMs(effectiveAr);
         double baseFadeIn = DifficultyMetrics.FadeInMs(effectiveAr);
 

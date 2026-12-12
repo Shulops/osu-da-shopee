@@ -223,15 +223,29 @@ public sealed class OnsetSelector
 
         if (focusMode == BeatmapFocusMode.Vocals)
         {
-            // Vocals focus: harvest vocal syllable attacks & melodic phrasing strongly, ignore drum-only hits
+            // Vocals focus: harvest vocal syllable attacks & sung phrasing strongly, ignore drum-only hits
             if (vocalGain > 0f)
             {
-                float vocalFloor = MathF.Max(difficulty == DifficultyPreset.Easy ? 0.065f : 0.045f, profile.VocalFloorFrac * 0.85f * maxVocal);
-                CollectAdaptivePeaks(vocal, frameDurationMs, durationMs, MathF.Max(0.70f, profile.VocalKStd - 0.12f), vocalFloor, MathF.Max(0.22f, profile.MinProminenceRatio - 0.04f), vocalGain * 1.45f, rawCandidates);
+                float vocalFloor = MathF.Max(difficulty == DifficultyPreset.Easy ? 0.060f : 0.042f, profile.VocalFloorFrac * 0.80f * maxVocal);
+                CollectAdaptivePeaks(vocal, frameDurationMs, durationMs, MathF.Max(0.68f, profile.VocalKStd - 0.16f), vocalFloor, MathF.Max(0.20f, profile.MinProminenceRatio - 0.05f), vocalGain * 1.65f, rawCandidates);
             }
+            if (melodyGain > 0f && vocalGain <= 0f)
+            {
+                CollectAdaptivePeaks(melody, frameDurationMs, durationMs, profile.BandKStd, MathF.Max(0.05f, profile.BandFloorFrac * 0.90f * maxMelody), profile.MinProminenceRatio, melodyGain * 1.05f, rawCandidates);
+            }
+        }
+        else if (focusMode == BeatmapFocusMode.Melody)
+        {
+            // Melody focus: harvest harmonic/instrumental melodic lines (piano, guitar, lead synth)
             if (melodyGain > 0f)
             {
-                CollectAdaptivePeaks(melody, frameDurationMs, durationMs, profile.BandKStd, MathF.Max(0.05f, profile.BandFloorFrac * 0.90f * maxMelody), profile.MinProminenceRatio, melodyGain * 1.15f, rawCandidates);
+                float melFloor = MathF.Max(difficulty == DifficultyPreset.Easy ? 0.060f : 0.045f, profile.BandFloorFrac * 0.82f * maxMelody);
+                CollectAdaptivePeaks(melody, frameDurationMs, durationMs, MathF.Max(0.72f, profile.BandKStd - 0.14f), melFloor, MathF.Max(0.22f, profile.MinProminenceRatio - 0.04f), melodyGain * 1.55f, rawCandidates);
+            }
+            if (vocalGain > 0f && difficulty != DifficultyPreset.Easy)
+            {
+                float vocalFloor = MathF.Max(0.06f, profile.VocalFloorFrac * maxVocal);
+                CollectAdaptivePeaks(vocal, frameDurationMs, durationMs, profile.VocalKStd + 0.08f, vocalFloor, profile.MinProminenceRatio, vocalGain * 0.72f, rawCandidates);
             }
         }
         else if (focusMode == BeatmapFocusMode.Beat)
@@ -484,10 +498,20 @@ public sealed class OnsetSelector
             {
                 signal[t] = difficulty switch
                 {
-                    DifficultyPreset.Easy => 2.15f * v + 1.05f * m + 0.16f * k + 0.10f * s,
-                    DifficultyPreset.Normal => 2.25f * v + 1.22f * m + 0.14f * k + 0.12f * s,
-                    DifficultyPreset.Hard => 2.35f * v + 1.32f * m + 0.12f * k + 0.14f * s + 0.06f * h,
-                    _ => 2.25f * v + 1.20f * m + 0.14f * k + 0.12f * s
+                    DifficultyPreset.Easy => 2.55f * v + 0.55f * m + 0.12f * k + 0.08f * s,
+                    DifficultyPreset.Normal => 2.65f * v + 0.65f * m + 0.10f * k + 0.10f * s,
+                    DifficultyPreset.Hard => 2.75f * v + 0.75f * m + 0.08f * k + 0.10f * s + 0.04f * h,
+                    _ => 2.65f * v + 0.65f * m + 0.10f * k + 0.10f * s
+                };
+            }
+            else if (focusMode == BeatmapFocusMode.Melody)
+            {
+                signal[t] = difficulty switch
+                {
+                    DifficultyPreset.Easy => 2.30f * m + 0.55f * v + 0.22f * k + 0.12f * s,
+                    DifficultyPreset.Normal => 2.45f * m + 0.65f * v + 0.18f * k + 0.16f * s + 0.08f * h,
+                    DifficultyPreset.Hard => 2.55f * m + 0.72f * v + 0.16f * k + 0.18f * s + 0.12f * h,
+                    _ => 2.45f * m + 0.65f * v + 0.18f * k + 0.16f * s
                 };
             }
             else if (focusMode == BeatmapFocusMode.Beat)

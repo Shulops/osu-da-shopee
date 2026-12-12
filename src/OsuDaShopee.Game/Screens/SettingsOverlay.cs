@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Text;
 using OsuDaShopee.Audio;
+using OsuDaShopee.Core.Gameplay;
 using OsuDaShopee.Core.Settings;
 using OsuDaShopee.Core.Skins;
 using OsuDaShopee.Core.Storage;
@@ -922,7 +923,7 @@ public sealed class SettingsOverlay : IGameScreen
             count++;
             float rawSpeed = UiPrimitives.DrawSlider(
                 new Rectangle(x, y, width, 54f),
-                "Velocidade da Música (0.50x a 4.00x)",
+                "Velocidade da Música (0.50x a 4.00x · tom preservado)",
                 $"{_settings.PlaybackSpeed:F2}x",
                 _settings.PlaybackSpeed,
                 0.50f,
@@ -941,6 +942,52 @@ public sealed class SettingsOverlay : IGameScreen
                 audioChanged = true;
             }
             y += 66f;
+        }
+
+        if (Show(SettingsTab.Gameplay, "Mods Clássicos (osu!standard)", "mods hd hr ez fl rx ap hidden hardrock easy flashlight relax autopilot gameplay jogo"))
+        {
+            count++;
+            _fonts.DrawText("Mods Clássicos (osu!standard)", new Vector2(x + 4f, y + 2f), 14, UiTheme.WithAlpha(theme.TextMuted, alpha), bold: true);
+            y += 24f;
+
+            (GameplayMods Mod, string Label, Color Accent)[] mods =
+            [
+                (GameplayMods.Hidden, "HD · Hidden", new Color(0xFF, 0xCC, 0x22, 255)),
+                (GameplayMods.HardRock, "HR · HardRock", new Color(244, 63, 94, 255)),
+                (GameplayMods.Easy, "EZ · Easy (3 vidas)", theme.EasyColor),
+                (GameplayMods.Flashlight, "FL · Flashlight", new Color(192, 132, 252, 255)),
+                (GameplayMods.Relax, "RX · Relax", theme.SecondaryAccent),
+                (GameplayMods.Autopilot, "AP · Autopilot", theme.PrimaryAccent)
+            ];
+
+            float mGap = 8f;
+            float mW = (width - mGap) * 0.5f;
+            float mH = 38f;
+            for (int i = 0; i < mods.Length; i++)
+            {
+                int col = i % 2;
+                int row = i / 2;
+                var m = mods[i];
+                bool isOn = (_settings.ActiveMods & m.Mod) != 0;
+                Rectangle mRect = new(x + col * (mW + mGap), y + row * (mH + mGap), mW, mH);
+                if (UiPrimitives.DrawButton(
+                        mRect,
+                        m.Label,
+                        _fonts,
+                        theme,
+                        isSelected: isOn,
+                        accentOverride: m.Accent,
+                        audio: _audio,
+                        fontSize: 13,
+                        alpha: alpha,
+                        interactable: interactable))
+                {
+                    _settings.ActiveMods = ModHelper.Toggle(_settings.ActiveMods, m.Mod);
+                    changed = true;
+                }
+            }
+
+            y += (mH + mGap) * 3f + 10f;
         }
 
         if (Show(SettingsTab.Gameplay, "Modo Autoplay", "auto autoplay bot assistir demonstracao gameplay jogo"))

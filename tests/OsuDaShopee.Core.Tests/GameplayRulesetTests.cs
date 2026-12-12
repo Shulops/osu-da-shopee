@@ -323,6 +323,102 @@ public class GameplayRulesetTests
     }
 
     [Fact]
+    public void ModHelper_PreparePlayableBeatmap_AppliesHardRockFlipScalingAndStacking()
+    {
+        var baseMap = new Beatmap
+        {
+            Id = "mod-test",
+            Cs = 4.0f,
+            Ar = 7.0f,
+            Od = 6.0f,
+            Hp = 5.0f,
+            StarRating = 4.5,
+            Objects =
+            [
+                new HitCircle { StartTimeMs = 1000, Position = new Vector2(200f, 100f) },
+                new HitCircle { StartTimeMs = 1150, Position = new Vector2(200f, 100f) }
+            ]
+        };
+
+        Beatmap hrMap = ModHelper.PreparePlayableBeatmap(baseMap, GameplayMods.HardRock);
+        Assert.Equal(5.2f, hrMap.Cs, 2);
+        Assert.Equal(9.8f, hrMap.Ar, 2);
+        Assert.Equal(8.4f, hrMap.Od, 2);
+        Assert.Equal(7.0f, hrMap.Hp, 2);
+
+        // Y is vertically flipped (384 - 100 = 284) and the first note is stacked diagonally
+        Assert.Equal(284f, hrMap.Objects[1].Position.Y, 2);
+        Assert.True(hrMap.Objects[0].Position.X < hrMap.Objects[1].Position.X);
+        Assert.True(hrMap.Objects[0].Position.Y < hrMap.Objects[1].Position.Y);
+
+        // Original map remains untouched
+        Assert.Equal(100f, baseMap.Objects[0].Position.Y, 2);
+        Assert.Equal(GameplayMods.HardRock, ModHelper.Toggle(GameplayMods.Easy, GameplayMods.HardRock));
+        Assert.Equal(GameplayMods.Easy, ModHelper.Toggle(GameplayMods.HardRock, GameplayMods.Easy));
+    }
+
+    [Fact]
+    public void GameplaySession_EasyMod_GrantsThreeLivesBeforeFail()
+    {
+        var objects = new List<HitObject>();
+        for (int i = 0; i < 40; i++)
+            objects.Add(new HitCircle { StartTimeMs = 1000 + i * 250, Position = new Vector2(200f, 200f) });
+
+        var map = new Beatmap
+        {
+            Id = "ez-lives",
+            Cs = 4f,
+            Ar = 8f,
+            Od = 7f,
+            Hp = 9f,
+            HpDrainMultiplier = 1f,
+            Objects = objects
+        };
+
+        var session = new GameplaySession(map, noFail: false, playbackRate: 1.0, mods: GameplayMods.Easy);
+        Assert.Equal(2, session.RemainingExtraLives);
+
+        var events = new List<HitEvent>();
+        bool revivedAtLeastOnce = false;
+        for (double t = 0; t <= 12000; t += 50)
+        {
+            session.Update(t, new GameplayInputState(Vector2.Zero, 0, false), events);
+            if (session.RemainingExtraLives < 2 && !session.IsFailed)
+                revivedAtLeastOnce = true;
+            if (session.IsFailed)
+                break;
+        }
+
+        Assert.True(revivedAtLeastOnce, "Easy mod should revive the player at least once before failing.");
+        Assert.Equal(0, session.RemainingExtraLives);
+    }
+
+    [Fact]
+    public void PerformanceCalculator_AndReplayRoundTrip_WorkDeterministically()
+    {
+        double ppSs = PerformanceCalculator.ComputePp(5.0, 8.0f, 100.0, 200, 200, 0, GameplayMods.None, 1.0);
+        double ppHdHr = PerformanceCalculator.ComputePp(5.5, 9.5f, 100.0, 200, 200, 0, GameplayMods.Hidden | GameplayMods.HardRock, 1.5);
+        double ppUnranked = PerformanceCalculator.ComputePp(5.0, 8.0f, 100.0, 200, 200, 0, GameplayMods.Relax, 1.0);
+        Assert.True(ppSs > 50.0);
+        Assert.True(ppHdHr > ppSs);
+        Assert.Equal(0.0, ppUnranked);
+
+        var rec = new ReplayRecorder();
+        rec.Record(100.0, new Vector2(100f, 100f), true, false, false, false);
+        rec.Record(200.0, new Vector2(200f, 150f), false, true, false, false);
+        ReplayData data = rec.BuildReplay("map-1", "song-1", GameplayMods.Hidden, false, 1.25f, new PlayScoreRecord { Score = 50000, Accuracy = 99.5, Pp = ppSs, Grade = Grade.S });
+
+        var player = new ReplayPlayer(data);
+        GameplayInputState s1 = player.Sample(100.0);
+        Assert.Equal(1, s1.PressEventsThisFrame);
+        Assert.True(s1.AnyHoldActive);
+        GameplayInputState sMid = player.Sample(150.0);
+        Assert.InRange(sMid.CursorPlayfieldPos.X, 149f, 151f);
+        GameplayInputState s2 = player.Sample(200.0);
+        Assert.Equal(1, s2.PressEventsThisFrame);
+    }
+
+    [Fact]
     public void HpSystem_PausesDuringLeadInBreaksAndSpinners_AndNoFailPreventsFail()
     {
         var map = new Beatmap

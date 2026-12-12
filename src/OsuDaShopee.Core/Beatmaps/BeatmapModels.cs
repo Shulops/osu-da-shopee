@@ -30,6 +30,8 @@ public enum BeatmapFocusMode
     Auto,
     /// <summary>Focused on vocal rhythm, lyrics cadence, and sustained sung phrases.</summary>
     Vocals,
+    /// <summary>Focused on instrumental melody, synths, guitars, and harmonic pitch lines.</summary>
+    Melody,
     /// <summary>Focused on drums, kick/snare groove, and percussive transients.</summary>
     Beat
 }
@@ -164,6 +166,7 @@ public sealed class BeatmapSetMetadata
     public bool IsImportedOsu { get; set; }
     public int GeneratorVersion { get; set; } = 1;
     public BeatmapFocusMode FocusMode { get; set; } = BeatmapFocusMode.Auto;
+    public double LocalAudioOffsetMs { get; set; }
 }
 
 public sealed class PlayScoreRecord
@@ -173,6 +176,8 @@ public sealed class PlayScoreRecord
     public long Score { get; set; }
     public int MaxCombo { get; set; }
     public double Accuracy { get; set; }
+    public double Pp { get; set; }
+    public string ModsLabel { get; set; } = string.Empty;
     public Grade Grade { get; set; }
     public int Count300 { get; set; }
     public int Count100 { get; set; }

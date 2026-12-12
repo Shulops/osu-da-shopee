@@ -932,11 +932,13 @@ public class BeatmapGeneratorTests
 
         BeatmapGenerationResult autoRes = pipeline.GenerateFromMonoPcm(samples, SampleRate, seed: 101, focusMode: BeatmapFocusMode.Auto);
         var (vocalMaps, _) = pipeline.RegenerateFullSetWithSeed(autoRes.Features, autoRes.Tempo, newSeed: 101, focusMode: BeatmapFocusMode.Vocals);
+        var (melodyMaps, _) = pipeline.RegenerateFullSetWithSeed(autoRes.Features, autoRes.Tempo, newSeed: 101, focusMode: BeatmapFocusMode.Melody);
         var (beatMaps, _) = pipeline.RegenerateFullSetWithSeed(autoRes.Features, autoRes.Tempo, newSeed: 101, focusMode: BeatmapFocusMode.Beat);
         var (newLayoutMaps, _) = pipeline.RegenerateFullSetWithSeed(autoRes.Features, autoRes.Tempo, newSeed: 987654, focusMode: BeatmapFocusMode.Auto);
 
         Assert.Contains("Automático", autoRes.Beatmaps[DifficultyPreset.Normal].Creator);
         Assert.Contains("Voz", vocalMaps[DifficultyPreset.Normal].Creator);
+        Assert.Contains("Melodia", melodyMaps[DifficultyPreset.Normal].Creator);
         Assert.Contains("Batida", beatMaps[DifficultyPreset.Normal].Creator);
 
         // Two different seeds ("Novo Layout") must produce substantially different object positions

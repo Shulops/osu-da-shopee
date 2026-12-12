@@ -34,6 +34,9 @@ public sealed class RhythmAudioMixer : ISampleProvider
     private long _voiceAgeCounter;
 
     private MusicTrack? _currentTrack;
+    private readonly PitchPreservingTimeStretcher _timeStretcher = new();
+    private MusicTrack? _lastStretchTrack;
+    private long _lastStretchSeekGen = -1;
     private long _totalOutputFramesMixed;
     private long _syncSeq;
     private int _spectrumRingWritePos;
@@ -318,44 +321,27 @@ public sealed class RhythmAudioMixer : ISampleProvider
                 }
                 else
                 {
-                    int framesProduced = 0;
-                    bool reachedEnd = false;
-                    long maxIdx = track.FrameCount - 1;
-
-                    if (maxIdx >= 0)
+                    if (!ReferenceEquals(_lastStretchTrack, track) || _lastStretchSeekGen != seekGen)
                     {
-                        for (int f = 0; f < framesRequested; f++)
-                        {
-                            double srcPos = startPos + f * rate;
-                            if (srcPos >= track.FrameCount)
-                            {
-                                reachedEnd = true;
-                                break;
-                            }
-
-                            long idx0 = (long)srcPos;
-                            if (idx0 > maxIdx) idx0 = maxIdx;
-                            long idx1 = idx0 < maxIdx ? idx0 + 1 : idx0;
-                            float frac = (float)(srcPos - idx0);
-                            float invFrac = 1.0f - frac;
-
-                            int s0 = (int)(idx0 << 1);
-                            int s1 = (int)(idx1 << 1);
-                            int dstIdx = f << 1;
-
-                            buffer[dstIdx] = (pcm[s0] * invFrac + pcm[s1] * frac) * musicGain;
-                            buffer[dstIdx + 1] = (pcm[s0 + 1] * invFrac + pcm[s1 + 1] * frac) * musicGain;
-                            framesProduced++;
-                        }
+                        _timeStretcher.Reset(startPos);
+                        _lastStretchTrack = track;
+                        _lastStretchSeekGen = seekGen;
                     }
-                    else
-                    {
-                        reachedEnd = true;
-                    }
+
+                    int framesProduced = _timeStretcher.Process(
+                        pcm,
+                        track.FrameCount,
+                        rate,
+                        musicGain,
+                        buffer,
+                        framesRequested,
+                        out double stretchedCursor,
+                        out bool reachedEnd);
 
                     endPos = reachedEnd
                         ? track.FrameCount
-                        : Math.Min(track.FrameCount, startPos + framesProduced * rate);
+                        : Math.Clamp(Math.Max(startPos, stretchedCursor), 0.0, track.FrameCount);
+                    _ = framesProduced;
                 }
             }
         }

@@ -55,7 +55,8 @@ public sealed class SliderRenderer : IDisposable
         Color bodyColor,
         UiTheme theme,
         float fadeAlpha,
-        Color? borderOverride = null)
+        Color? borderOverride = null,
+        float snakeProgress01 = 1f)
     {
         ArgumentNullException.ThrowIfNull(slider);
         int id = RuntimeHelpers.GetHashCode(slider);
@@ -70,7 +71,8 @@ public sealed class SliderRenderer : IDisposable
             theme,
             fadeAlpha,
             Raylib.GetScreenWidth(),
-            Raylib.GetScreenHeight());
+            Raylib.GetScreenHeight(),
+            snakeProgress01);
     }
 
     public void DrawSlider(
@@ -130,7 +132,8 @@ public sealed class SliderRenderer : IDisposable
         UiTheme theme,
         float fadeAlpha,
         int screenW,
-        int screenH)
+        int screenH,
+        float snakeProgress01 = 1f)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(curve);
@@ -175,6 +178,12 @@ public sealed class SliderRenderer : IDisposable
             var newNode = new LinkedListNode<CachedSliderEntry>(entry);
             _lru.AddFirst(newNode);
             _cache[key] = newNode;
+        }
+
+        if (snakeProgress01 < 0.995f)
+        {
+            DrawSnakingSlider(curve, tf, radiusOsu, bodyColor, borderOverride, theme, clampedAlpha, snakeProgress01);
+            return;
         }
 
         byte tintAlpha = (byte)Math.Clamp((int)MathF.Round(clampedAlpha * 255f), 0, 255);
@@ -383,6 +392,58 @@ public sealed class SliderRenderer : IDisposable
             originY = Math.Max(0, screenH - boxH);
 
         return true;
+    }
+
+    private void DrawSnakingSlider(
+        SliderCurve curve,
+        PlayfieldTransform tf,
+        float radiusOsu,
+        Color bodyColor,
+        Color? borderOverride,
+        UiTheme theme,
+        float fadeAlpha,
+        float snakeProgress01)
+    {
+        float clampedAlpha = Math.Clamp(fadeAlpha, 0f, 1f);
+        float clampedSnake = Math.Clamp(snakeProgress01, 0.02f, 1f);
+        if (clampedAlpha <= 0.004f || curve.SampledPoints.Count == 0)
+            return;
+
+        IReadOnlyList<Vector2> sampled = curve.SampledPoints;
+        float screenRadius = MathF.Max(2f, tf.ScaleLength(radiusOsu));
+        float innerRadius = screenRadius * SliderBorderStart;
+        Color borderCol = UiTheme.WithAlpha(borderOverride ?? (theme.IsLightMode ? new Color(248, 250, 252, 255) : Color.White), clampedAlpha * 0.90f);
+        Color innerCol = UiTheme.WithAlpha(bodyColor, clampedAlpha * SliderBodyAlpha);
+
+        int maxIdx = Math.Clamp((int)MathF.Ceiling((sampled.Count - 1) * clampedSnake), 1, sampled.Count - 1);
+        int step = Math.Max(1, maxIdx / 28);
+
+        // Pass 1: outer border
+        Vector2 prev = tf.PlayfieldToScreen(sampled[0]);
+        Raylib.DrawCircleV(prev, screenRadius, borderCol);
+        for (int i = step; i <= maxIdx; i += step)
+        {
+            Vector2 cur = tf.PlayfieldToScreen(sampled[i]);
+            Raylib.DrawLineEx(prev, cur, screenRadius * 2f, borderCol);
+            Raylib.DrawCircleV(cur, screenRadius, borderCol);
+            prev = cur;
+        }
+        Vector2 tip = tf.PlayfieldToScreen(curve.PositionAtProgress(clampedSnake));
+        Raylib.DrawLineEx(prev, tip, screenRadius * 2f, borderCol);
+        Raylib.DrawCircleV(tip, screenRadius, borderCol);
+
+        // Pass 2: inner body
+        prev = tf.PlayfieldToScreen(sampled[0]);
+        Raylib.DrawCircleV(prev, innerRadius, innerCol);
+        for (int i = step; i <= maxIdx; i += step)
+        {
+            Vector2 cur = tf.PlayfieldToScreen(sampled[i]);
+            Raylib.DrawLineEx(prev, cur, innerRadius * 2f, innerCol);
+            Raylib.DrawCircleV(cur, innerRadius, innerCol);
+            prev = cur;
+        }
+        Raylib.DrawLineEx(prev, tip, innerRadius * 2f, innerCol);
+        Raylib.DrawCircleV(tip, innerRadius, innerCol);
     }
 
     private void EvictNode(LinkedListNode<CachedSliderEntry> node)

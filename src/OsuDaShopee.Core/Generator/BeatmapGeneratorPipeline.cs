@@ -243,7 +243,8 @@ public sealed class BeatmapGeneratorPipeline
 
     private static string FormatCreatorLabel(BeatmapFocusMode focusMode) => focusMode switch
     {
-        BeatmapFocusMode.Vocals => "IA DSP v4 · Voz/Canto",
+        BeatmapFocusMode.Vocals => "IA DSP v4 · Voz",
+        BeatmapFocusMode.Melody => "IA DSP v4 · Melodia",
         BeatmapFocusMode.Beat => "IA DSP v4 · Batida",
         _ => "IA DSP v4 · Automático"
     };

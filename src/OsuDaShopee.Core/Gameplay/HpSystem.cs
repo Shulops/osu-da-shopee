@@ -16,16 +16,18 @@ public sealed class HpSystem
     private readonly float _drainMultiplier;
     private readonly bool _noFail;
 
-    public HpSystem(float hp, float drainMultiplier = 1.0f, bool noFail = false)
+    public HpSystem(float hp, float drainMultiplier = 1.0f, bool noFail = false, int extraLives = 0)
     {
         _hp = float.IsFinite(hp) ? hp : 5.0f;
         _drainMultiplier = float.IsFinite(drainMultiplier) ? System.Math.Max(0.0f, drainMultiplier) : 1.0f;
         _noFail = noFail;
+        RemainingExtraLives = System.Math.Max(0, extraLives);
         CurrentHp = 100.0;
     }
 
     public double CurrentHp { get; private set; }
     public bool IsFailed { get; private set; }
+    public int RemainingExtraLives { get; private set; }
 
     public static double BaseDrainPerSec(float hp) => 1.6 + 0.55 * hp;
 
@@ -110,7 +112,17 @@ public sealed class HpSystem
 
         CurrentHp = System.Math.Clamp(CurrentHp + delta, 0.0, 100.0);
         if (!_noFail && CurrentHp <= 0.0)
-            IsFailed = true;
+        {
+            if (RemainingExtraLives > 0)
+            {
+                RemainingExtraLives--;
+                CurrentHp = 100.0;
+            }
+            else
+            {
+                IsFailed = true;
+            }
+        }
     }
 
     internal readonly record struct DrainInterval(double StartMs, double EndMs);

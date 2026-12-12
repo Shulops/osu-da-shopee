@@ -1,6 +1,7 @@
 using System.Numerics;
 using OsuDaShopee.Audio;
 using OsuDaShopee.Core.Beatmaps;
+using OsuDaShopee.Core.Gameplay;
 using OsuDaShopee.Core.Generator;
 using OsuDaShopee.Core.Settings;
 using OsuDaShopee.Core.Skins;
@@ -84,6 +85,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     private string _selectedSongId = string.Empty;
     private DifficultyPreset _selectedDifficulty = DifficultyPreset.Normal;
     private BeatmapFocusMode _selectedFocusMode = BeatmapFocusMode.Auto;
+    private LibrarySortMode _sortMode = LibrarySortMode.Recent;
     private int _selectedBeatmapIndex;
     private float _osuDiffScrollOffset;
     private float _lastDiffCardStride = 360f;
@@ -327,7 +329,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         }
     }
 
-    internal bool LaunchSelectedGameplay()
+    internal bool LaunchSelectedGameplay(ReplayData? replayToPlay = null)
     {
         LibrarySongEntry? entry = GetSelectedSong();
         if (entry is null)
@@ -355,23 +357,44 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         EnsureBlurredBackground(entry);
         Texture2D? bgTex = _hasBlurredBg && _blurTargetsCreated ? _blurTargetB.Texture : null;
 
-        var context = new GameplayContext
+        GameplayContext BuildContext(ReplayData? replay) => new()
         {
             Metadata = entry.Metadata,
             Beatmap = beatmap,
             StereoPcm = stereoPcm,
             SampleRate = sampleRate,
             BlurredBackgroundTexture = bgTex,
+            ReplayToPlay = replay,
             OnCompleted = record =>
             {
                 _store.SaveBestScoreById(entry, beatmap, record);
+            },
+            OnReplayRecorded = recorded =>
+            {
+                try { _store.SaveReplay(entry, recorded); } catch { }
+            },
+            OnWatchReplay = watchReplay =>
+            {
+                var repGameplay = new GameplayScreen(
+                    BuildContext(watchReplay),
+                    _audio,
+                    _settings,
+                    _themes,
+                    _shaders,
+                    _fonts,
+                    _sliders,
+                    _cursorTrail,
+                    _input,
+                    _screens,
+                    _skins);
+                _screens.TransitionTo(repGameplay);
             },
             OnExitToMenu = () => _screens.TransitionTo(this),
             OnOpenSettings = _openSettings
         };
 
         var gameplay = new GameplayScreen(
-            context,
+            BuildContext(replayToPlay),
             _audio,
             _settings,
             _themes,
@@ -395,6 +418,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         _allSongs.AddRange(saved);
 
         _demoEntry.BestScores = _store.LoadDemoScores();
+        _demoEntry.ScoreHistoryById = _store.LoadDemoScoreHistory();
         _allSongs.Add(_demoEntry);
 
         ApplySearchFilter();
@@ -421,7 +445,47 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 _filteredSongs.Add(entry);
             }
         }
+
+        switch (_sortMode)
+        {
+            case LibrarySortMode.Title:
+                _filteredSongs.Sort(static (a, b) =>
+                    StringComparer.OrdinalIgnoreCase.Compare(a.Metadata.Title, b.Metadata.Title));
+                break;
+            case LibrarySortMode.Bpm:
+                _filteredSongs.Sort(static (a, b) =>
+                    b.Metadata.MaxBpm.CompareTo(a.Metadata.MaxBpm));
+                break;
+            case LibrarySortMode.Stars:
+                _filteredSongs.Sort(static (a, b) =>
+                {
+                    double sa = GetMaxStarRating(a);
+                    double sb = GetMaxStarRating(b);
+                    return sb.CompareTo(sa);
+                });
+                break;
+        }
     }
+
+    private static double GetMaxStarRating(LibrarySongEntry entry)
+    {
+        IReadOnlyList<Beatmap> maps = entry.GetOrderedBeatmaps();
+        double max = 0.0;
+        for (int i = 0; i < maps.Count; i++)
+        {
+            if (maps[i].StarRating > max)
+                max = maps[i].StarRating;
+        }
+        return max;
+    }
+
+    private static string FormatSortModeLabel(LibrarySortMode mode) => mode switch
+    {
+        LibrarySortMode.Title => "Título",
+        LibrarySortMode.Bpm => "BPM",
+        LibrarySortMode.Stars => "Estrelas",
+        _ => "Recentes"
+    };
 
     private LibrarySongEntry? GetSelectedSong()
     {
@@ -785,7 +849,9 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 ImportBrowserFilter.AllSupported,
                 "Importar Músicas (.mp3), Mapas osu! (.osz / .osu) ou Skins (.osk)",
                 DispatchImportByExtension,
-                () => _screens.CloseOverlay());
+                () => _screens.CloseOverlay(),
+                getFocusMode: () => _selectedFocusMode,
+                onFocusModeChanged: mode => _selectedFocusMode = mode);
             _screens.OpenOverlay(_importBrowser);
             return;
         }
@@ -1567,11 +1633,30 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             theme.TextMuted,
             bold: true);
 
+        string sortLabel = $"↕ {FormatSortModeLabel(_sortMode)}";
+        float sortW = _fonts.MeasureText(sortLabel, 11, bold: true).X + 18f;
         string countText = _filteredSongs.Count == 1 ? "1 faixa" : $"{_filteredSongs.Count} faixas";
+        float countW = _fonts.MeasureText(countText, 12, bold: true).X;
+        Rectangle sortBtn = new(layout.LeftPanel.X + layout.LeftPanel.Width - pad - countW - sortW - 10f, layout.LeftPanel.Y + 10f, sortW, 24f);
+        if (UiPrimitives.DrawButton(
+                sortBtn,
+                sortLabel,
+                _fonts,
+                theme,
+                isSelected: _sortMode != LibrarySortMode.Recent,
+                audio: _audio,
+                fontSize: 11,
+                enabled: !blocked) && !blocked)
+        {
+            _sortMode = (LibrarySortMode)(((int)_sortMode + 1) % 4);
+            ApplySearchFilter();
+            _targetScrollOffset = 0f;
+        }
+
         _fonts.DrawTextRight(
             countText,
             new Vector2(layout.LeftPanel.X + layout.LeftPanel.Width - pad, layout.LeftPanel.Y + 15f),
-            13,
+            12,
             theme.PrimaryAccent,
             bold: true);
 
@@ -1872,6 +1957,11 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         {
             px += DrawInfoPill(px, pillsY, "AUTOPLAY", new Color(0x66, 0xCC, 0xFF, 255), theme) + 8f;
         }
+        else if (_settings.ActiveMods != GameplayMods.None)
+        {
+            string modPillText = ModHelper.FormatBadgeString(_settings.ActiveMods, _settings.NoFailEnabled, false, 1.0);
+            px += DrawInfoPill(px, pillsY, modPillText, theme.SecondaryAccent, theme) + 8f;
+        }
         string modeTag = entry.IsBuiltInDemo ? "DEMO" : (entry.Metadata.IsImportedOsu ? "MAPA OSU!" : $"IA DSP v{entry.Metadata.GeneratorVersion}");
         px += DrawInfoPill(px, pillsY, modeTag, theme.EasyColor, theme) + 8f;
         if (entry.IsCurrentGenerationFavorited)
@@ -1880,7 +1970,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         }
 
         if (pbW > 0f)
-            RenderPersonalBestShowcase(pbRect, activeBest, activeMap, theme);
+            RenderPersonalBestShowcase(pbRect, entry, activeBest, activeMap, theme, blocked);
 
         // 2. Interactive Glowing Waveform Scrubber
         float waveY = heroCard.Y + heroCard.Height + (layout.IsCompact ? 14f : 20f);
@@ -2288,7 +2378,13 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         }
     }
 
-    private void RenderPersonalBestShowcase(Rectangle rect, PlayScoreRecord? best, Beatmap? map, UiTheme theme)
+    private void RenderPersonalBestShowcase(
+        Rectangle rect,
+        LibrarySongEntry entry,
+        PlayScoreRecord? best,
+        Beatmap? map,
+        UiTheme theme,
+        bool blocked)
     {
         float round = UiPrimitives.ComputeRoundness(rect, 12f);
         Color bg = theme.IsLightMode
@@ -2299,7 +2395,32 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         Raylib.DrawRectangleRounded(rect, round, 8, bg);
         Raylib.DrawRectangleRoundedLinesEx(rect, round, 8, 1.1f, UiTheme.WithAlpha(best is not null ? accent : theme.PanelBorder, 0.60f));
 
-        _fonts.DrawText("SEU RECORDE", new Vector2(rect.X + 14f, rect.Y + 12f), 11, theme.TextMuted, bold: true);
+        IReadOnlyList<PlayScoreRecord> history = map is not null ? entry.GetScoreHistory(map) : Array.Empty<PlayScoreRecord>();
+        string headerText = history.Count > 1 ? $"SEU RECORDE (TOP {history.Count})" : "SEU RECORDE";
+        _fonts.DrawText(headerText, new Vector2(rect.X + 14f, rect.Y + 11f), 11, theme.TextMuted, bold: true);
+
+        bool hasReplay = map is not null && !string.IsNullOrWhiteSpace(map.Id) && _store.HasReplay(entry, map.Id);
+        if (hasReplay)
+        {
+            Rectangle repBtn = new(rect.X + rect.Width - 78f, rect.Y + 7f, 68f, 22f);
+            if (UiPrimitives.DrawButton(
+                    repBtn,
+                    "▶ Replay",
+                    _fonts,
+                    theme,
+                    isSelected: true,
+                    accentOverride: new Color(0xFF, 0xCC, 0x22, 255),
+                    audio: _audio,
+                    fontSize: 11,
+                    enabled: !blocked) && !blocked)
+            {
+                ReplayData? replay = _store.LoadReplay(entry, map!.Id);
+                if (replay is not null && replay.Frames.Count > 0)
+                    LaunchSelectedGameplay(replay);
+                else
+                    ShowToast("Replay indisponível para esta dificuldade.", isError: true);
+            }
+        }
 
         if (best is not null)
         {
@@ -2313,15 +2434,27 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 _ => theme.HardColor
             };
 
-            Vector2 gCenter = new(rect.X + 42f, rect.Y + rect.Height * 0.5f + 10f);
+            Vector2 gCenter = new(rect.X + 38f, rect.Y + rect.Height * 0.5f + 10f);
             if (!theme.IsLightMode)
-                Raylib.DrawCircleV(gCenter, 28f, UiTheme.WithAlpha(gradeCol, 0.18f));
-            _fonts.DrawTextCentered(gradeStr, gCenter, 36, gradeCol, bold: true);
+                Raylib.DrawCircleV(gCenter, 24f, UiTheme.WithAlpha(gradeCol, 0.18f));
+            _fonts.DrawTextCentered(gradeStr, gCenter, 32, gradeCol, bold: true);
 
-            float infoX = rect.X + 82f;
-            _fonts.DrawText(ScreenUiHelper.FormatScore8(best.Score), new Vector2(infoX, rect.Y + 42f), 18, theme.TextPrimary, bold: true);
-            _fonts.DrawText($"{best.Accuracy:F2}%", new Vector2(infoX, rect.Y + 68f), 15, theme.PrimaryAccent, bold: true);
-            _fonts.DrawText($"Combo máx: {best.MaxCombo}x", new Vector2(infoX, rect.Y + 94f), 12, theme.TextMuted);
+            float infoX = rect.X + 74f;
+            _fonts.DrawText(ScreenUiHelper.FormatScore8(best.Score), new Vector2(infoX, rect.Y + 34f), 17, theme.TextPrimary, bold: true);
+            string ppPart = best.Pp > 0.05 ? $"  ·  {best.Pp:F0} pp" : string.Empty;
+            _fonts.DrawText($"{best.Accuracy:F2}%{ppPart}", new Vector2(infoX, rect.Y + 57f), 14, theme.PrimaryAccent, bold: true);
+            string modPart = string.IsNullOrWhiteSpace(best.ModsLabel) ? string.Empty : $" · {best.ModsLabel}";
+            _fonts.DrawText($"Combo: {best.MaxCombo}x{modPart}", new Vector2(infoX, rect.Y + 79f), 12, theme.TextMuted);
+
+            if (history.Count > 1 && rect.Height >= 118f)
+            {
+                PlayScoreRecord second = history[1];
+                string runnerUp = _fonts.TruncateWithEllipsis(
+                    $"#2 {second.Grade} · {second.Score:N0} · {second.Accuracy:F1}%",
+                    11,
+                    rect.Width - (infoX - rect.X) - 10f);
+                _fonts.DrawText(runnerUp, new Vector2(infoX, rect.Y + 99f), 11, UiTheme.WithAlpha(theme.TextMuted, 0.85f));
+            }
         }
         else
         {
@@ -2435,12 +2568,13 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             float fBtnH = MathF.Min(32f, compRect.Y + compRect.Height - fBtnY - 10f);
             if (fBtnH >= 24f)
             {
-                const float fGap = 8f;
-                float fBtnW = (segW - fGap * 2f) / 3f;
+                const float fGap = 6f;
+                float fBtnW = (segW - fGap * 3f) / 4f;
                 (BeatmapFocusMode Mode, string Label, Color Accent)[] markers =
                 [
                     (BeatmapFocusMode.Auto, "Automático", theme.PrimaryAccent),
-                    (BeatmapFocusMode.Vocals, "Voz / Canto", theme.SecondaryAccent),
+                    (BeatmapFocusMode.Vocals, "Voz", theme.SecondaryAccent),
+                    (BeatmapFocusMode.Melody, "Melodia", new Color(192, 132, 252, 255)),
                     (BeatmapFocusMode.Beat, "Batida", new Color(0xFF, 0xCC, 0x22, 255))
                 ];
 
@@ -2474,24 +2608,78 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             }
         }
 
-        // Right card: Quick Controls & Active Setup Card
+        // Right card: Classic Mods + Local Offset + Speed Multiplier
         Rectangle infoRect = new(rect.X + halfW + gap, row2Y, halfW, row2H);
         Raylib.DrawRectangleRounded(infoRect, compRound, 8, cardFill);
         Raylib.DrawRectangleRoundedLinesEx(infoRect, compRound, 8, 1f, UiTheme.WithAlpha(theme.PanelBorder, 0.45f));
 
-        _fonts.DrawText("SEU SETUP ATIVO", new Vector2(infoRect.X + 16f, infoRect.Y + 12f), 11, theme.TextMuted, bold: true);
-        _fonts.DrawTextRight(theme.DisplayName, new Vector2(infoRect.X + infoRect.Width - 16f, infoRect.Y + 12f), 11, theme.PrimaryAccent, bold: true);
+        _fonts.DrawText("MODS & OFFSET LOCAL", new Vector2(infoRect.X + 16f, infoRect.Y + 12f), 11, theme.TextMuted, bold: true);
 
-        string k1 = InputManager.GetKeyDisplayName(_settings.Key1);
-        string k2 = InputManager.GetKeyDisplayName(_settings.Key2);
-        string sens = $"{_settings.MouseSensitivity:F2}x";
-        string fpsStr = _settings.FpsCap == FpsCapMode.Uncapped ? "Sem limite" : _settings.FpsCap.ToString().Replace("Fps", "") + " FPS";
+        // Local per-song Audio Offset stepper (-150ms .. +150ms, step 5ms)
+        double localOff = Math.Round(entry.Metadata.LocalAudioOffsetMs);
+        string localOffStr = localOff > 0 ? $"+{localOff:F0}ms" : $"{localOff:F0}ms";
+        float offBtnW = 24f;
+        float offBtnH = 20f;
+        float offRightX = infoRect.X + infoRect.Width - 16f;
+        float offY = infoRect.Y + 8f;
+        Rectangle offPlusRect = new(offRightX - offBtnW, offY, offBtnW, offBtnH);
+        Rectangle offMinusRect = new(offPlusRect.X - 66f - offBtnW, offY, offBtnW, offBtnH);
 
+        if (UiPrimitives.DrawButton(offMinusRect, "-", _fonts, theme, fontSize: 12, enabled: !blocked && localOff > -150.0, audio: _audio) && !blocked)
+        {
+            entry.Metadata.LocalAudioOffsetMs = Math.Clamp(localOff - 5.0, -150.0, 150.0);
+            try { _store.SaveSongMetadata(entry); } catch { }
+        }
+
+        _fonts.DrawTextCentered(
+            localOffStr,
+            new Vector2((offMinusRect.X + offBtnW + offPlusRect.X) * 0.5f, offY + offBtnH * 0.5f),
+            11,
+            Math.Abs(localOff) > 0.5 ? theme.SecondaryAccent : theme.TextMuted,
+            bold: true);
+
+        if (UiPrimitives.DrawButton(offPlusRect, "+", _fonts, theme, fontSize: 12, enabled: !blocked && localOff < 150.0, audio: _audio) && !blocked)
+        {
+            entry.Metadata.LocalAudioOffsetMs = Math.Clamp(localOff + 5.0, -150.0, 150.0);
+            try { _store.SaveSongMetadata(entry); } catch { }
+        }
+
+        // Classic osu!standard Mods toggle row (HD, HR, EZ, FL, RX, AP)
         float iy = infoRect.Y + 34f;
-        float iCol = (infoRect.Width - 32f) / 3f;
-        DrawMiniLegend(infoRect.X + 16f, iy, "Teclas", $"{k1} / {k2}", theme.PrimaryAccent, theme);
-        DrawMiniLegend(infoRect.X + 16f + iCol, iy, "Sensib.", sens, theme.SecondaryAccent, theme);
-        DrawMiniLegend(infoRect.X + 16f + iCol * 2f, iy, "FPS", fpsStr, theme.EasyColor, theme);
+        float modRowX = infoRect.X + 16f;
+        float modRowW = infoRect.Width - 32f;
+        const float modGap = 6f;
+        (GameplayMods Mod, string Code, Color Accent)[] modItems =
+        [
+            (GameplayMods.Hidden, "HD", new Color(0xFF, 0xCC, 0x22, 255)),
+            (GameplayMods.HardRock, "HR", new Color(244, 63, 94, 255)),
+            (GameplayMods.Easy, "EZ", theme.EasyColor),
+            (GameplayMods.Flashlight, "FL", new Color(192, 132, 252, 255)),
+            (GameplayMods.Relax, "RX", theme.SecondaryAccent),
+            (GameplayMods.Autopilot, "AP", theme.PrimaryAccent)
+        ];
+        float modBtnW = (modRowW - modGap * (modItems.Length - 1)) / modItems.Length;
+        float modBtnH = 34f;
+        for (int mi = 0; mi < modItems.Length; mi++)
+        {
+            var m = modItems[mi];
+            bool active = (_settings.ActiveMods & m.Mod) != 0;
+            Rectangle mBtn = new(modRowX + mi * (modBtnW + modGap), iy, modBtnW, modBtnH);
+            if (UiPrimitives.DrawButton(
+                    mBtn,
+                    m.Code,
+                    _fonts,
+                    theme,
+                    isSelected: active,
+                    accentOverride: m.Accent,
+                    audio: _audio,
+                    fontSize: 13,
+                    enabled: !blocked) && !blocked)
+            {
+                _settings.ActiveMods = ModHelper.Toggle(_settings.ActiveMods, m.Mod);
+                try { _store.SaveSettings(_settings); } catch { }
+            }
+        }
 
         if (row2H >= 134f)
         {
@@ -3316,7 +3504,8 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
     private static string FormatFocusLabel(BeatmapFocusMode mode) => mode switch
     {
-        BeatmapFocusMode.Vocals => "Voz / Canto",
+        BeatmapFocusMode.Vocals => "Voz",
+        BeatmapFocusMode.Melody => "Melodia",
         BeatmapFocusMode.Beat => "Batida",
         _ => "Automático"
     };
@@ -3438,6 +3627,14 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         None,
         Select,
         Delete
+    }
+
+    private enum LibrarySortMode
+    {
+        Recent,
+        Title,
+        Bpm,
+        Stars
     }
 
     private enum JobKind

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using OsuDaShopee.Core.Gameplay;
 
 namespace OsuDaShopee.Core.Settings;
 
@@ -113,6 +114,7 @@ public sealed class UserSettings
     public bool CursorTrailEnabled { get; set; } = true;
     public bool NoFailEnabled { get; set; }
     public bool AutoplayEnabled { get; set; }
+    public GameplayMods ActiveMods { get; set; } = GameplayMods.None;
 
     public float PlaybackSpeed
     {
@@ -193,6 +195,7 @@ public sealed class UserSettings
         PlaybackSpeed = _playbackSpeed;
         ParallaxIntensity = _parallaxIntensity;
         ApproachRateOverride = _approachRateOverride;
+        ActiveMods = ModHelper.Normalize(ActiveMods);
 
         if (Key1 <= 0) Key1 = DefaultKey1;
         if (Key2 <= 0) Key2 = DefaultKey2;

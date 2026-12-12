@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Numerics;
 using OsuDaShopee.Audio;
+using OsuDaShopee.Core.Beatmaps;
 using OsuDaShopee.Core.Settings;
 using OsuDaShopee.Game.Rendering;
 using OsuDaShopee.Game.UI;
@@ -35,6 +36,8 @@ public sealed class ImportBrowserOverlay : IGameScreen
 
     private Action<string>? _onFileSelected;
     private Action? _onClosed;
+    private Func<BeatmapFocusMode>? _getFocusMode;
+    private Action<BeatmapFocusMode>? _onFocusModeChanged;
     private string _title = "Importar Arquivo";
     private ImportBrowserFilter _filter = ImportBrowserFilter.AllSupported;
     private string _currentDirectory = string.Empty;
@@ -69,12 +72,16 @@ public sealed class ImportBrowserOverlay : IGameScreen
         ImportBrowserFilter defaultFilter,
         string title,
         Action<string> onFileSelected,
-        Action onClosed)
+        Action onClosed,
+        Func<BeatmapFocusMode>? getFocusMode = null,
+        Action<BeatmapFocusMode>? onFocusModeChanged = null)
     {
         _filter = defaultFilter;
         _title = string.IsNullOrWhiteSpace(title) ? "Importar Arquivo" : title;
         _onFileSelected = onFileSelected;
         _onClosed = onClosed;
+        _getFocusMode = getFocusMode;
+        _onFocusModeChanged = onFocusModeChanged;
         _searchQuery = string.Empty;
         _searchFocused = false;
         _selectedIndex = -1;
@@ -252,8 +259,10 @@ public sealed class ImportBrowserOverlay : IGameScreen
 
         // Main split body: Left Quick-Access Sidebar + Right File List
         float bodyY = filterY + 46f;
+        bool showFocusRow = _getFocusMode is not null && _onFocusModeChanged is not null && _filter is ImportBrowserFilter.AllSupported or ImportBrowserFilter.AudioMp3;
+        float focusRowH = showFocusRow ? 46f : 0f;
         float footerH = 60f;
-        float bodyH = MathF.Max(180f, modal.Y + modal.Height - footerH - bodyY - 8f);
+        float bodyH = MathF.Max(160f, modal.Y + modal.Height - footerH - focusRowH - bodyY - 8f);
         float sideW = 220f;
         float splitGap = 14f;
 
@@ -262,6 +271,53 @@ public sealed class ImportBrowserOverlay : IGameScreen
 
         RenderSidebar(sideRect, theme, eased);
         RenderFilePane(mainRect, theme, eased, mouse);
+
+        // Optional MP3 Beatmap Focus Mode selector bar right above footer so user picks Auto / Voz / Melodia / Batida on import!
+        if (showFocusRow)
+        {
+            float rowY = bodyY + bodyH + 8f;
+            float rowW = modal.Width - pad * 2f;
+            BeatmapFocusMode currentFocus = _getFocusMode!();
+
+            _fonts.DrawText(
+                "MARCADOR MP3:",
+                new Vector2(modal.X + pad, rowY + 11f),
+                12,
+                UiTheme.WithAlpha(theme.TextMuted, eased),
+                bold: true);
+
+            float startX = modal.X + pad + 118f;
+            float availW = MathF.Max(220f, rowW - 118f);
+            const float fGap = 8f;
+            float btnW = (availW - fGap * 3f) / 4f;
+            (BeatmapFocusMode Mode, string Label, Color Accent)[] markers =
+            [
+                (BeatmapFocusMode.Auto, "Automático", theme.PrimaryAccent),
+                (BeatmapFocusMode.Vocals, "Voz", theme.SecondaryAccent),
+                (BeatmapFocusMode.Melody, "Melodia", new Color(192, 132, 252, 255)),
+                (BeatmapFocusMode.Beat, "Batida", new Color(0xFF, 0xCC, 0x22, 255))
+            ];
+
+            for (int m = 0; m < markers.Length; m++)
+            {
+                var mk = markers[m];
+                Rectangle mr = new(startX + m * (btnW + fGap), rowY + 3f, btnW, 32f);
+                if (UiPrimitives.DrawButton(
+                        mr,
+                        mk.Label,
+                        _fonts,
+                        theme,
+                        isSelected: currentFocus == mk.Mode,
+                        accentOverride: mk.Accent,
+                        audio: _audio,
+                        fontSize: 12,
+                        alpha: eased,
+                        interactable: !_justOpened))
+                {
+                    _onFocusModeChanged!(mk.Mode);
+                }
+            }
+        }
 
         // Footer bar: Selected file info + Cancel / Import CTA
         float footerY = modal.Y + modal.Height - footerH + 4f;

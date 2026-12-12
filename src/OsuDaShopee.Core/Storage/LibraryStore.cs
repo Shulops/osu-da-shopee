@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using OsuDaShopee.Core.Beatmaps;
+using OsuDaShopee.Core.Gameplay;
 using OsuDaShopee.Core.Settings;
 
 namespace OsuDaShopee.Core.Storage;
@@ -15,6 +16,7 @@ public sealed class LibrarySongEntry
     public List<Beatmap> AllBeatmaps { get; set; } = new();
     public Dictionary<DifficultyPreset, PlayScoreRecord> BestScores { get; set; } = new();
     public Dictionary<string, PlayScoreRecord> BestScoresById { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, List<PlayScoreRecord>> ScoreHistoryById { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool IsBuiltInDemo { get; init; }
     public bool HasFavoriteGeneration { get; set; }
     public int? FavoriteGenerationSeed { get; set; }
@@ -55,6 +57,16 @@ public sealed class LibrarySongEntry
 
         return null;
     }
+
+    public IReadOnlyList<PlayScoreRecord> GetScoreHistory(Beatmap map)
+    {
+        string key = !string.IsNullOrWhiteSpace(map.Id) ? map.Id : map.DisplayDifficultyName;
+        if (ScoreHistoryById.TryGetValue(key, out List<PlayScoreRecord>? list) && list.Count > 0)
+            return list;
+
+        PlayScoreRecord? best = GetBestScore(map);
+        return best is not null ? new[] { best } : Array.Empty<PlayScoreRecord>();
+    }
 }
 
 /// <summary>
@@ -71,6 +83,11 @@ public sealed class LibraryStore
     private const string MetadataFileName = "metadata.json";
     private const string ScoresFileName = "scores.json";
     private const string ScoresByIdFileName = "scores-by-id.json";
+    private const string ScoreHistoryFileName = "score-history.json";
+    private const string DemoScoreHistoryFileName = "demo-score-history.json";
+    private const string ReplaysFolderName = "replays";
+    private const string DemoReplaysFolderName = "DemoReplays";
+    private const int MaxScoreHistoryPerDifficulty = 10;
     private const string OsuBeatmapsFileName = "osu-beatmaps.json";
     private const string GeneratedAllBeatmapsFileName = "generated-beatmaps.json";
     private const string FavoriteGenerationFileName = "favorite-generation.json";
@@ -114,6 +131,63 @@ public sealed class LibraryStore
     {
         string path = Path.Combine(RootDirectory, DemoScoresFileName);
         return LoadScoresFile(path);
+    }
+
+    public Dictionary<string, List<PlayScoreRecord>> LoadDemoScoreHistory()
+    {
+        string path = Path.Combine(RootDirectory, DemoScoreHistoryFileName);
+        return LoadScoreHistoryFile(path);
+    }
+
+    public void SaveSongMetadata(LibrarySongEntry entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        entry.Metadata.LocalAudioOffsetMs = System.Math.Clamp(entry.Metadata.LocalAudioOffsetMs, -150.0, 150.0);
+
+        if (entry.IsBuiltInDemo || string.IsNullOrWhiteSpace(entry.FolderPath))
+            return;
+
+        Directory.CreateDirectory(entry.FolderPath);
+        WriteTextAtomic(
+            Path.Combine(entry.FolderPath, MetadataFileName),
+            JsonSerializer.Serialize(entry.Metadata, BeatmapJson.Options));
+    }
+
+    public void SaveReplay(LibrarySongEntry entry, ReplayData replay)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        ArgumentNullException.ThrowIfNull(replay);
+
+        string? path = GetReplayFilePath(entry, replay.BeatmapId);
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+
+        WriteTextAtomic(path, JsonSerializer.Serialize(replay, BeatmapJson.Options));
+    }
+
+    public ReplayData? LoadReplay(LibrarySongEntry entry, string beatmapId)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        string? path = GetReplayFilePath(entry, beatmapId);
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            return null;
+
+        try
+        {
+            string json = File.ReadAllText(path, Encoding.UTF8);
+            return JsonSerializer.Deserialize<ReplayData>(json, BeatmapJson.Options);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public bool HasReplay(LibrarySongEntry entry, string beatmapId)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        string? path = GetReplayFilePath(entry, beatmapId);
+        return !string.IsNullOrWhiteSpace(path) && File.Exists(path);
     }
 
     public List<LibrarySongEntry> LoadAllSongs()
@@ -425,6 +499,9 @@ public sealed class LibraryStore
         ArgumentNullException.ThrowIfNull(beatmap);
         ArgumentNullException.ThrowIfNull(score);
 
+        string key = !string.IsNullOrWhiteSpace(beatmap.Id) ? beatmap.Id : beatmap.DisplayDifficultyName;
+        RecordScoreHistory(entry, key, score);
+
         if (!beatmap.IsImportedOsu && entry.AllBeatmaps.Count <= 3)
         {
             bool improved = SaveBestScore(entry, beatmap.Difficulty, score);
@@ -433,7 +510,6 @@ public sealed class LibraryStore
             return improved;
         }
 
-        string key = !string.IsNullOrWhiteSpace(beatmap.Id) ? beatmap.Id : beatmap.DisplayDifficultyName;
         if (entry.BestScoresById.TryGetValue(key, out PlayScoreRecord? existing) && score.Score <= existing.Score)
             return false;
 
@@ -445,6 +521,36 @@ public sealed class LibraryStore
         }
 
         return true;
+    }
+
+    private void RecordScoreHistory(LibrarySongEntry entry, string key, PlayScoreRecord score)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+            return;
+
+        if (!entry.ScoreHistoryById.TryGetValue(key, out List<PlayScoreRecord>? list))
+        {
+            list = new List<PlayScoreRecord>();
+            entry.ScoreHistoryById[key] = list;
+        }
+
+        list.Add(score);
+        list.Sort(static (a, b) =>
+        {
+            int cmp = b.Score.CompareTo(a.Score);
+            return cmp != 0 ? cmp : b.PlayedAtUtc.CompareTo(a.PlayedAtUtc);
+        });
+        if (list.Count > MaxScoreHistoryPerDifficulty)
+            list.RemoveRange(MaxScoreHistoryPerDifficulty, list.Count - MaxScoreHistoryPerDifficulty);
+
+        string historyPath = entry.IsBuiltInDemo
+            ? Path.Combine(RootDirectory, DemoScoreHistoryFileName)
+            : (!string.IsNullOrWhiteSpace(entry.FolderPath) ? Path.Combine(entry.FolderPath, ScoreHistoryFileName) : string.Empty);
+
+        if (!string.IsNullOrWhiteSpace(historyPath))
+        {
+            WriteTextAtomic(historyPath, JsonSerializer.Serialize(entry.ScoreHistoryById, BeatmapJson.Options));
+        }
     }
 
     public bool SaveBestScore(LibrarySongEntry entry, DifficultyPreset difficulty, PlayScoreRecord score)
@@ -565,6 +671,7 @@ public sealed class LibraryStore
 
             Dictionary<DifficultyPreset, PlayScoreRecord> scores = LoadScoresFile(Path.Combine(folderPath, ScoresFileName));
             Dictionary<string, PlayScoreRecord> scoresById = LoadScoresByIdFile(Path.Combine(folderPath, ScoresByIdFileName));
+            Dictionary<string, List<PlayScoreRecord>> scoreHistory = LoadScoreHistoryFile(Path.Combine(folderPath, ScoreHistoryFileName));
             (bool hasFavorite, int? favoriteSeed) = TryReadFavoriteGenerationMeta(Path.Combine(folderPath, FavoriteGenerationFileName));
 
             return new LibrarySongEntry
@@ -577,6 +684,7 @@ public sealed class LibraryStore
                 AllBeatmaps = allBeatmaps,
                 BestScores = scores,
                 BestScoresById = scoresById,
+                ScoreHistoryById = scoreHistory,
                 IsBuiltInDemo = false,
                 HasFavoriteGeneration = hasFavorite,
                 FavoriteGenerationSeed = favoriteSeed
@@ -642,6 +750,41 @@ public sealed class LibraryStore
         {
             return new Dictionary<string, PlayScoreRecord>(StringComparer.OrdinalIgnoreCase);
         }
+    }
+
+    private static Dictionary<string, List<PlayScoreRecord>> LoadScoreHistoryFile(string path)
+    {
+        if (!File.Exists(path))
+            return new Dictionary<string, List<PlayScoreRecord>>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            string json = File.ReadAllText(path, Encoding.UTF8);
+            var loaded = JsonSerializer.Deserialize<Dictionary<string, List<PlayScoreRecord>>>(json, BeatmapJson.Options);
+            return loaded is not null
+                ? new Dictionary<string, List<PlayScoreRecord>>(loaded, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, List<PlayScoreRecord>>(StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return new Dictionary<string, List<PlayScoreRecord>>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    private string? GetReplayFilePath(LibrarySongEntry entry, string beatmapId)
+    {
+        string baseDir = entry.IsBuiltInDemo
+            ? Path.Combine(RootDirectory, DemoReplaysFolderName)
+            : (!string.IsNullOrWhiteSpace(entry.FolderPath) ? Path.Combine(entry.FolderPath, ReplaysFolderName) : string.Empty);
+
+        if (string.IsNullOrWhiteSpace(baseDir))
+            return null;
+
+        string safeToken = SanitizeFolderToken(beatmapId, 64);
+        if (string.IsNullOrWhiteSpace(safeToken))
+            safeToken = "default";
+
+        return Path.Combine(baseDir, $"{safeToken}.json");
     }
 
     private static string? FindAudioFileInFolder(string folderPath)

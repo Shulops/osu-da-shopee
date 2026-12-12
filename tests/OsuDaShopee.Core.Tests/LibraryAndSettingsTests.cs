@@ -1,5 +1,6 @@
 using System.Numerics;
 using OsuDaShopee.Core.Beatmaps;
+using OsuDaShopee.Core.Gameplay;
 using OsuDaShopee.Core.Settings;
 using OsuDaShopee.Core.Storage;
 
@@ -263,6 +264,75 @@ public class LibraryAndSettingsTests
             List<LibrarySongEntry> songs = store.LoadAllSongs();
             LibrarySongEntry validLoaded = Assert.Single(songs);
             Assert.Equal("Valid Track", validLoaded.Metadata.Title);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LibraryStore_ScoreHistoryTop10_LocalOffset_AndReplayPersistence()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"OsuDaShopee_HistoryTest_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+
+        try
+        {
+            var store = new LibraryStore(tempRoot);
+            string mp3 = Path.Combine(tempRoot, "track.mp3");
+            File.WriteAllBytes(mp3, "MP3-HIST"u8.ToArray());
+
+            Beatmap map = CreateSampleBeatmap("hist-normal", DifficultyPreset.Normal, 7.5f, 4f, 42);
+            LibrarySongEntry entry = store.SaveImportedSong(
+                mp3,
+                new BeatmapSetMetadata { Title = "History Track", Artist = "Tester", DurationMs = 15_000 },
+                coverArtBytes: null,
+                new Dictionary<DifficultyPreset, Beatmap> { [DifficultyPreset.Normal] = map });
+
+            // Save 12 scores -> should retain Top 10 sorted descending
+            for (int i = 1; i <= 12; i++)
+            {
+                store.SaveBestScoreById(entry, map, new PlayScoreRecord
+                {
+                    BeatmapId = map.Id,
+                    Difficulty = DifficultyPreset.Normal,
+                    Score = i * 10_000,
+                    Accuracy = 95.0,
+                    MaxCombo = i * 10,
+                    Pp = i * 5.5,
+                    ModsLabel = "+HD",
+                    Grade = Grade.S
+                });
+            }
+
+            // Persist local audio offset
+            entry.Metadata.LocalAudioOffsetMs = -25.0;
+            store.SaveSongMetadata(entry);
+
+            // Persist replay
+            var rec = new ReplayRecorder();
+            rec.Record(500.0, new Vector2(120f, 180f), true, false, false, false);
+            rec.Record(700.0, new Vector2(220f, 190f), false, false, false, false);
+            store.SaveReplay(entry, rec.BuildReplay(map.Id, entry.Metadata.SongId, GameplayMods.Hidden, false, 1.5f, new PlayScoreRecord { Score = 120_000, Accuracy = 95.0, Grade = Grade.S }));
+
+            // Reload from disk and verify everything persisted
+            LibrarySongEntry reloaded = Assert.Single(store.LoadAllSongs());
+            Assert.Equal(-25.0, reloaded.Metadata.LocalAudioOffsetMs, 2);
+
+            IReadOnlyList<PlayScoreRecord> history = reloaded.GetScoreHistory(map);
+            Assert.Equal(10, history.Count);
+            Assert.Equal(120_000, history[0].Score);
+            Assert.Equal(30_000, history[^1].Score);
+            Assert.Equal("+HD", history[0].ModsLabel);
+
+            Assert.True(store.HasReplay(reloaded, map.Id));
+            ReplayData? loadedReplay = store.LoadReplay(reloaded, map.Id);
+            Assert.NotNull(loadedReplay);
+            Assert.Equal(GameplayMods.Hidden, loadedReplay!.Mods);
+            Assert.Equal(1.5, loadedReplay.PlaybackSpeed, 2);
+            Assert.Equal(2, loadedReplay.Frames.Count);
         }
         finally
         {

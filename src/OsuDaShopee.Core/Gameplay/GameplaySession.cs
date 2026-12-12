@@ -84,11 +84,19 @@ public sealed class GameplaySession
     private readonly int _diffMult;
     private readonly double _playbackRate;
     private readonly double _speedScoreMultiplier;
+    private readonly GameplayMods _mods;
+    private readonly bool _noFail;
+    private readonly bool _autoplay;
 
     private double _lastUpdateTimeMs = double.NaN;
     private int _completedCount;
 
-    public GameplaySession(Beatmap beatmap, bool noFail = false, double playbackRate = 1.0)
+    public GameplaySession(
+        Beatmap beatmap,
+        bool noFail = false,
+        double playbackRate = 1.0,
+        GameplayMods mods = GameplayMods.None,
+        bool autoplay = false)
     {
         ArgumentNullException.ThrowIfNull(beatmap);
 
@@ -125,13 +133,17 @@ public sealed class GameplaySession
             }
         }
 
+        _mods = ModHelper.Normalize(mods);
+        _noFail = noFail;
+        _autoplay = autoplay;
+        bool isRelaxOrAutopilot = (_mods & (GameplayMods.Relax | GameplayMods.Autopilot)) != 0;
+        int extraLives = (_mods & GameplayMods.Easy) != 0 ? 2 : 0;
+
         _activeDrainIntervals = HpSystem.BuildActiveDrainIntervals(_objects, out _, out _);
-        _hp = new HpSystem(beatmap.Hp, beatmap.HpDrainMultiplier, noFail);
+        _hp = new HpSystem(beatmap.Hp, beatmap.HpDrainMultiplier, noFail || autoplay || isRelaxOrAutopilot, extraLives);
 
         _playbackRate = double.IsFinite(playbackRate) ? System.Math.Clamp(playbackRate, 0.50, 4.00) : 1.0;
-        _speedScoreMultiplier = _playbackRate > 1.001
-            ? 1.0 + (_playbackRate - 1.0) * 0.25
-            : (_playbackRate < 0.999 ? 0.50 + 0.50 * _playbackRate : 1.0);
+        _speedScoreMultiplier = ModHelper.ComputeScoreMultiplier(_mods, noFail, _playbackRate);
 
         _circleRadius = DifficultyMetrics.CircleRadiusOsuPx(beatmap.Cs);
         (double baseW300, double baseW100, double baseW50, double baseMiss) = DifficultyMetrics.HitWindowsMs(beatmap.Od);
@@ -166,6 +178,8 @@ public sealed class GameplaySession
     public int CountMiss { get; private set; }
     public double Accuracy => GradeCalculator.ComputeAccuracy(Count300, Count100, Count50, CountMiss);
     public double CurrentHp => _hp.CurrentHp;
+    public int RemainingExtraLives => _hp.RemainingExtraLives;
+    public GameplayMods Mods => _mods;
     public bool IsFailed => _hp.IsFailed;
     public bool IsFinished { get; private set; }
     public IReadOnlyList<double> HitErrorsMs => _hitErrorsMs;
@@ -240,6 +254,16 @@ public sealed class GameplaySession
             meanHitError = sum / _hitErrorsMs.Count;
         }
 
+        double pp = PerformanceCalculator.ComputePp(
+            Beatmap.StarRating,
+            Beatmap.Od,
+            Accuracy,
+            MaxCombo,
+            _objects.Length,
+            CountMiss,
+            _mods,
+            _playbackRate);
+
         return new PlayScoreRecord
         {
             BeatmapId = Beatmap.Id,
@@ -247,6 +271,8 @@ public sealed class GameplaySession
             Score = Score,
             MaxCombo = MaxCombo,
             Accuracy = Accuracy,
+            Pp = pp,
+            ModsLabel = ModHelper.FormatBadgeString(_mods, _noFail, _autoplay, _playbackRate),
             Grade = GradeCalculator.ComputeGrade(Count300, Count100, Count50, CountMiss),
             Count300 = Count300,
             Count100 = Count100,
