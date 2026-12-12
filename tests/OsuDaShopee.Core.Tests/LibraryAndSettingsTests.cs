@@ -525,4 +525,34 @@ public class LibraryAndSettingsTests
         Assert.Equal(0.0f, parsed.ApproachRateOverride, 3);
         Assert.Equal(5.5f, parsed.ResolveEffectiveAr(5.5f), 3);
     }
+
+    [Fact]
+    public void AppVersionInfo_DetectsNewerGitHubReleasesAndExtractsExeAssetUrl()
+    {
+        Assert.True(AppVersionInfo.IsNewerVersion("v1.4.0", "1.3.0"));
+        Assert.True(AppVersionInfo.IsNewerVersion("2.0.0", "1.3.0"));
+        Assert.False(AppVersionInfo.IsNewerVersion("v1.3.0", "1.3.0"));
+        Assert.False(AppVersionInfo.IsNewerVersion("v1.2.0", "1.3.0"));
+
+        const string sampleJson = """
+        {
+          "tag_name": "v1.4.0",
+          "html_url": "https://github.com/Shulops/osu-da-shopee/releases/tag/v1.4.0",
+          "assets": [
+            {
+              "name": "OsuDaShopee.exe",
+              "browser_download_url": "https://github.com/Shulops/osu-da-shopee/releases/download/v1.4.0/OsuDaShopee.exe"
+            }
+          ]
+        }
+        """;
+
+        UpdateAvailableInfo? update = AppVersionInfo.ParseLatestReleaseJson(sampleJson, "1.3.0");
+        Assert.NotNull(update);
+        Assert.Equal("v1.4.0", update!.LatestTag);
+        Assert.Equal("https://github.com/Shulops/osu-da-shopee/releases/download/v1.4.0/OsuDaShopee.exe", update.DownloadUrl);
+
+        // Same or older version returns null
+        Assert.Null(AppVersionInfo.ParseLatestReleaseJson(sampleJson, "1.4.0"));
+    }
 }

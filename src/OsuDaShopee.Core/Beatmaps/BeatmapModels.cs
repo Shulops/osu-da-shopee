@@ -21,6 +21,19 @@ public enum DifficultyPreset
     Hard
 }
 
+/// <summary>
+/// Selects which musical layer the procedural beatmap generator prioritizes.
+/// </summary>
+public enum BeatmapFocusMode
+{
+    /// <summary>Balanced automatic mapping combining beat, melody, and vocals.</summary>
+    Auto,
+    /// <summary>Focused on vocal rhythm, lyrics cadence, and sustained sung phrases.</summary>
+    Vocals,
+    /// <summary>Focused on drums, kick/snare groove, and percussive transients.</summary>
+    Beat
+}
+
 public enum SliderCurveType
 {
     Linear,
@@ -150,6 +163,7 @@ public sealed class BeatmapSetMetadata
     public bool HasCoverArt { get; set; }
     public bool IsImportedOsu { get; set; }
     public int GeneratorVersion { get; set; } = 1;
+    public BeatmapFocusMode FocusMode { get; set; } = BeatmapFocusMode.Auto;
 }
 
 public sealed class PlayScoreRecord

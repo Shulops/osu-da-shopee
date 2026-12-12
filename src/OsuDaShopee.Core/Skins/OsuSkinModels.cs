@@ -226,7 +226,17 @@ public sealed class OsuSkinStore
 
         try
         {
-            using (ZipArchive archive = ZipFile.OpenRead(oskPath))
+            ZipArchive archive;
+            try
+            {
+                archive = ZipFile.OpenRead(oskPath);
+            }
+            catch (InvalidDataException)
+            {
+                throw new InvalidDataException("Arquivo .osk não é um pacote ZIP válido (pode estar corrompido ou em formato RAR/7z).");
+            }
+
+            using (archive)
             {
                 if (archive.Entries.Count == 0)
                     throw new InvalidDataException("O arquivo .osk está vazio.");
@@ -239,20 +249,43 @@ public sealed class OsuSkinStore
                     if (string.IsNullOrEmpty(entry.Name))
                         continue; // directory entry
 
-                    string relPath = entry.FullName.Replace('\\', '/').TrimStart('/');
-                    if (string.IsNullOrWhiteSpace(relPath))
+                    string rawRel = entry.FullName.Replace('\\', '/').TrimStart('/');
+                    if (string.IsNullOrWhiteSpace(rawRel) || rawRel.EndsWith('/'))
                         continue;
 
-                    string destPath = Path.GetFullPath(Path.Combine(tempExtract, relPath));
-                    if (!destPath.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase))
-                        continue; // zip-slip guard
+                    // Skip macOS archive metadata forks
+                    if (rawRel.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase)
+                        || entry.Name.StartsWith("._", StringComparison.Ordinal))
+                        continue;
 
-                    string? parent = Path.GetDirectoryName(destPath);
-                    if (!string.IsNullOrEmpty(parent))
-                        Directory.CreateDirectory(parent);
+                    string? safeRel = SanitizeArchiveRelativePath(rawRel);
+                    if (string.IsNullOrWhiteSpace(safeRel))
+                        continue;
 
-                    entry.ExtractToFile(destPath, overwrite: true);
-                    extractedFiles++;
+                    try
+                    {
+                        string destPath = Path.GetFullPath(Path.Combine(tempExtract, safeRel));
+                        if (!destPath.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase))
+                            continue; // zip-slip guard
+
+                        if (Directory.Exists(destPath))
+                            continue;
+
+                        string? parent = Path.GetDirectoryName(destPath);
+                        if (!string.IsNullOrEmpty(parent))
+                        {
+                            if (File.Exists(parent))
+                                continue;
+                            Directory.CreateDirectory(parent);
+                        }
+
+                        entry.ExtractToFile(destPath, overwrite: true);
+                        extractedFiles++;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PathTooLongException or ArgumentException or NotSupportedException or InvalidDataException)
+                    {
+                        // Skip single malformed/locked non-critical entry instead of aborting the whole skin!
+                    }
                 }
 
                 if (extractedFiles == 0)
@@ -267,15 +300,9 @@ public sealed class OsuSkinStore
             string skinId = ResolveUniqueSkinId(preferredName);
             string finalDir = Path.Combine(SkinsDirectory, skinId);
 
-            if (string.Equals(Path.GetFullPath(contentRoot), Path.GetFullPath(tempExtract), StringComparison.OrdinalIgnoreCase))
-            {
-                Directory.Move(tempExtract, finalDir);
-            }
-            else
-            {
-                Directory.Move(contentRoot, finalDir);
+            MoveOrCopyDirectory(contentRoot, finalDir);
+            if (!string.Equals(Path.GetFullPath(contentRoot), Path.GetFullPath(tempExtract), StringComparison.OrdinalIgnoreCase))
                 TryDeleteDirectory(tempExtract);
-            }
 
             return TryLoadSkinFromDirectory(finalDir)
                 ?? throw new InvalidDataException("Falha ao carregar a skin importada.");
@@ -405,6 +432,55 @@ public sealed class OsuSkinStore
         }
         string cleaned = sb.ToString().Trim('-');
         return string.IsNullOrWhiteSpace(cleaned) ? $"osu-skin-{Guid.NewGuid().ToString("N")[..6]}" : cleaned;
+    }
+
+    private static string? SanitizeArchiveRelativePath(string rawRel)
+    {
+        string[] parts = rawRel.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0)
+            return null;
+
+        char[] invalidChars = Path.GetInvalidFileNameChars();
+        var cleanParts = new List<string>(parts.Length);
+        for (int i = 0; i < parts.Length; i++)
+        {
+            string seg = parts[i];
+            if (seg == "." || seg == "..")
+                return null;
+
+            var sb = new StringBuilder(seg.Length);
+            for (int c = 0; c < seg.Length; c++)
+            {
+                char ch = seg[c];
+                if (ch < 32 || Array.IndexOf(invalidChars, ch) >= 0)
+                    sb.Append('_');
+                else
+                    sb.Append(ch);
+            }
+
+            string cleaned = sb.ToString().Trim().TrimEnd('.');
+            if (string.IsNullOrWhiteSpace(cleaned))
+                continue;
+
+            cleanParts.Add(cleaned);
+        }
+
+        return cleanParts.Count == 0 ? null : Path.Combine(cleanParts.ToArray());
+    }
+
+    private static void MoveOrCopyDirectory(string sourceDir, string destDir)
+    {
+        try
+        {
+            Directory.Move(sourceDir, destDir);
+            return;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Fallback when Windows Defender / filesystem temporarily locks the freshly extracted folder
+            CopyDirectoryRecursive(sourceDir, destDir);
+            TryDeleteDirectory(sourceDir);
+        }
     }
 
     private static void CopyDirectoryRecursive(string srcDir, string dstDir)

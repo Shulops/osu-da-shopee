@@ -83,6 +83,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
     private string _selectedSongId = string.Empty;
     private DifficultyPreset _selectedDifficulty = DifficultyPreset.Normal;
+    private BeatmapFocusMode _selectedFocusMode = BeatmapFocusMode.Auto;
     private int _selectedBeatmapIndex;
     private float _osuDiffScrollOffset;
     private float _lastDiffCardStride = 360f;
@@ -743,7 +744,11 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             if (string.IsNullOrWhiteSpace(candidate))
                 continue;
             string ext = Path.GetExtension(candidate);
-            bool isSkinFolder = Directory.Exists(candidate) && File.Exists(Path.Combine(candidate, "skin.ini"));
+            bool isSkinFolder = Directory.Exists(candidate)
+                && (File.Exists(Path.Combine(candidate, "skin.ini"))
+                    || File.Exists(Path.Combine(candidate, "hitcircle.png"))
+                    || File.Exists(Path.Combine(candidate, "hitcircle@2x.png"))
+                    || File.Exists(Path.Combine(candidate, "cursor.png")));
             bool isSkinIni = Path.GetFileName(candidate).Equals("skin.ini", StringComparison.OrdinalIgnoreCase);
             if (ext.Equals(".mp3", StringComparison.OrdinalIgnoreCase)
                 || ext.Equals(".osz", StringComparison.OrdinalIgnoreCase)
@@ -919,6 +924,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
         int targetRate = _audio.SampleRate;
         int seed = Random.Shared.Next(1, int.MaxValue);
+        BeatmapFocusMode focusMode = _selectedFocusMode;
 
         _ = Task.Run(() =>
         {
@@ -932,12 +938,14 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                     decoded.MonoDsp44100,
                     Mp3Decoder.DspSampleRate,
                     seed,
-                    p => UpdateJobProgress(job, TranslateStageName(p.StageName), 0.14f + p.Progress01 * 0.82f));
+                    p => UpdateJobProgress(job, TranslateStageName(p.StageName), 0.14f + p.Progress01 * 0.82f),
+                    focusMode);
 
                 decoded.Metadata.MinBpm = generated.Tempo.MinBpm;
                 decoded.Metadata.MaxBpm = generated.Tempo.MaxBpm;
                 decoded.Metadata.PreviewTimeMs = generated.Features.ChorusPreviewTimeMs;
                 decoded.Metadata.GeneratorVersion = BeatmapGeneratorPipeline.CurrentGeneratorVersion;
+                decoded.Metadata.FocusMode = focusMode;
 
                 UpdateJobProgress(job, "Salvando na Biblioteca...", 0.98f);
 
@@ -962,7 +970,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         });
     }
 
-    private void StartRegeneratePipeline(LibrarySongEntry entry)
+    private void StartRegeneratePipeline(LibrarySongEntry entry, BeatmapFocusMode? focusOverride = null)
     {
         if (IsBackgroundJobRunning())
             return;
@@ -980,18 +988,23 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         }
 
         CancelPendingPreviewDecode();
+        BeatmapFocusMode focusMode = focusOverride ?? entry.Metadata.FocusMode;
         bool forceReanalyze = entry.Metadata.GeneratorVersion < BeatmapGeneratorPipeline.CurrentGeneratorVersion;
         CachedSongAudio? cached = null;
         if (!forceReanalyze)
             _audioCache.TryGetValue(entry.Metadata.SongId, out cached);
         int targetRate = _audio.SampleRate;
         int newSeed = Random.Shared.Next(1, int.MaxValue);
+        string focusLabel = FormatFocusLabel(focusMode);
 
         var job = new BackgroundJobState
         {
             Kind = JobKind.Regenerate,
             TargetEntry = entry,
-            StageName = cached?.Features is not null ? "Regerando 8 dificuldades (2★–9★)..." : "Reanalisando Áudio (DSP v4)...",
+            RegeneratedFocusMode = focusMode,
+            StageName = cached?.Features is not null
+                ? $"Gerando novo layout ({focusLabel})..."
+                : $"Reanalisando Áudio ({focusLabel})...",
             Progress01 = 0.05f
         };
 
@@ -1008,7 +1021,8 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                         cached.Features,
                         cached.Tempo,
                         newSeed,
-                        p => UpdateJobProgress(job, TranslateStageName(p.StageName), p.Progress01));
+                        p => UpdateJobProgress(job, TranslateStageName(p.StageName), p.Progress01),
+                        focusMode);
 
                     lock (_jobLock)
                     {
@@ -1040,7 +1054,8 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                     monoDsp,
                     Mp3Decoder.DspSampleRate,
                     newSeed,
-                    p => UpdateJobProgress(job, TranslateStageName(p.StageName), 0.12f + p.Progress01 * 0.86f));
+                    p => UpdateJobProgress(job, TranslateStageName(p.StageName), 0.12f + p.Progress01 * 0.86f),
+                    focusMode);
 
                 lock (_jobLock)
                 {
@@ -1166,6 +1181,11 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 if (finished.RegeneratedPreviewMs is { } newPrevMs)
                     entry.Metadata.PreviewTimeMs = newPrevMs;
                 entry.Metadata.GeneratorVersion = BeatmapGeneratorPipeline.CurrentGeneratorVersion;
+                if (finished.RegeneratedFocusMode is { } newFocus)
+                {
+                    entry.Metadata.FocusMode = newFocus;
+                    _selectedFocusMode = newFocus;
+                }
 
                 _store.SaveRegeneratedBeatmaps(entry, newMaps, finished.RegeneratedAllBeatmaps);
                 if (finished.RegenCachedAudio is { } regenAudio)
@@ -1175,11 +1195,11 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 {
                     IReadOnlyList<Beatmap> updatedMaps = entry.GetOrderedBeatmaps();
                     _selectedBeatmapIndex = Math.Clamp(_selectedBeatmapIndex, 0, Math.Max(0, updatedMaps.Count - 1));
-                    if (_userRequestedPreview && (!_previewStartedForCurrent || !_audio.Mixer.IsMusicPlaying))
+                    if (_userRequestedPreview && !_previewPaused && (!_previewStartedForCurrent || !_audio.Mixer.IsMusicPlaying))
                         StartPreviewForSong(entry);
                 }
 
-                ShowToast($"Mapas atualizados ({entry.GetOrderedBeatmaps().Count} dificuldades · 2★–9★)!", isError: false);
+                ShowToast($"Novo layout gerado ({FormatFocusLabel(entry.Metadata.FocusMode)} · {entry.GetOrderedBeatmaps().Count} diffs)!", isError: false);
             }
             catch (Exception ex)
             {
@@ -2056,6 +2076,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         {
             RenderBeatmapStatsDashboard(
                 new Rectangle(innerX, dashTop, innerW, dashAvailH),
+                entry,
                 activeMap,
                 entry.Metadata,
                 theme,
@@ -2320,6 +2341,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
     private void RenderBeatmapStatsDashboard(
         Rectangle rect,
+        LibrarySongEntry entry,
         Beatmap map,
         BeatmapSetMetadata metadata,
         UiTheme theme,
@@ -2391,7 +2413,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         DrawMiniLegend(segX + colW, legY, "Sliders", sliders.ToString(), theme.SecondaryAccent, theme);
         DrawMiniLegend(segX + colW * 2f, legY, "Spinners", spinners.ToString(), theme.EasyColor, theme);
 
-        // Row 2 metrics when space allows (eliminates lower dark void inside card!)
+        // Row 2: 3 Generation Focus Markers (Automático / Voz / Batida) directly inside the left card!
         if (row2H >= 134f)
         {
             float divY = legY + 46f;
@@ -2401,11 +2423,55 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 1f,
                 UiTheme.WithAlpha(theme.PanelBorder, 0.24f));
 
-            float r2Y = divY + 10f;
-            string bpmShort = FormatBpmLabel(metadata, speed).Replace(" BPM", "");
-            DrawMiniLegend(segX, r2Y, "Total Objetos", map.Objects.Count.ToString(), theme.TextMuted, theme);
-            DrawMiniLegend(segX + colW, r2Y, "Duração", ScreenUiHelper.FormatClockMmSs(metadata.DurationMs / speed), theme.TextMuted, theme);
-            DrawMiniLegend(segX + colW * 2f, r2Y, "BPM", bpmShort, theme.TextMuted, theme);
+            bool isProcedural = !entry.IsBuiltInDemo && !entry.Metadata.IsImportedOsu;
+            BeatmapFocusMode activeFocus = isProcedural ? entry.Metadata.FocusMode : _selectedFocusMode;
+
+            float focusLabelY = divY + 8f;
+            _fonts.DrawText("MARCADOR DE GERAÇÃO", new Vector2(segX, focusLabelY), 11, theme.TextMuted, bold: true);
+            string focusHint = isProcedural ? $"Ativo: {FormatFocusLabel(activeFocus)}" : $"Padrão MP3: {FormatFocusLabel(activeFocus)}";
+            _fonts.DrawTextRight(focusHint, new Vector2(segX + segW, focusLabelY - 1f), 11, theme.PrimaryAccent, bold: true);
+
+            float fBtnY = focusLabelY + 19f;
+            float fBtnH = MathF.Min(32f, compRect.Y + compRect.Height - fBtnY - 10f);
+            if (fBtnH >= 24f)
+            {
+                const float fGap = 8f;
+                float fBtnW = (segW - fGap * 2f) / 3f;
+                (BeatmapFocusMode Mode, string Label, Color Accent)[] markers =
+                [
+                    (BeatmapFocusMode.Auto, "Automático", theme.PrimaryAccent),
+                    (BeatmapFocusMode.Vocals, "Voz / Canto", theme.SecondaryAccent),
+                    (BeatmapFocusMode.Beat, "Batida", new Color(0xFF, 0xCC, 0x22, 255))
+                ];
+
+                for (int m = 0; m < markers.Length; m++)
+                {
+                    var mk = markers[m];
+                    bool isSel = activeFocus == mk.Mode;
+                    Rectangle mRect = new(segX + m * (fBtnW + fGap), fBtnY, fBtnW, fBtnH);
+                    if (UiPrimitives.DrawButton(
+                            mRect,
+                            mk.Label,
+                            _fonts,
+                            theme,
+                            isSelected: isSel,
+                            accentOverride: mk.Accent,
+                            audio: _audio,
+                            fontSize: 12,
+                            enabled: !blocked) && !blocked)
+                    {
+                        _selectedFocusMode = mk.Mode;
+                        if (isProcedural)
+                        {
+                            StartRegeneratePipeline(entry, mk.Mode);
+                        }
+                        else
+                        {
+                            ShowToast($"Marcador padrão para próximos MP3: {mk.Label}", isError: false);
+                        }
+                    }
+                }
+            }
         }
 
         // Right card: Quick Controls & Active Setup Card
@@ -3248,6 +3314,13 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         return _cachedScaledSrValue;
     }
 
+    private static string FormatFocusLabel(BeatmapFocusMode mode) => mode switch
+    {
+        BeatmapFocusMode.Vocals => "Voz / Canto",
+        BeatmapFocusMode.Beat => "Batida",
+        _ => "Automático"
+    };
+
     private static string FormatBpmLabel(BeatmapSetMetadata metadata, float speed = 1.0f)
     {
         double rate = float.IsFinite(speed) ? Math.Clamp(speed, 0.5, 4.0) : 1.0;
@@ -3390,6 +3463,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         public List<Beatmap>? RegeneratedAllBeatmaps { get; set; }
         public TempoAnalysisResult? RegeneratedTempo { get; set; }
         public double? RegeneratedPreviewMs { get; set; }
+        public BeatmapFocusMode? RegeneratedFocusMode { get; set; }
         public CachedSongAudio? RegenCachedAudio { get; set; }
     }
 }

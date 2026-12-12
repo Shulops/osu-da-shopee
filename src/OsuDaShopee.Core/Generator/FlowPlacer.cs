@@ -85,14 +85,23 @@ public sealed class FlowPlacer
         List<TimingPoint> timingPoints = TimingPointUtility.Normalize(tempo.TimingPoints);
         var rng = new Random(seed);
 
+        // Seed-driven geometric archetype so every "Novo Layout" produces a genuinely distinct playfield flow!
+        int layoutStyle = rng.Next(5); // 0=SweepingArcs, 1=SharpZigZag, 2=TriangularJumps, 3=PerimeterOrbit, 4=AsymmetricClusters
+        bool mirrorX = rng.Next(2) == 1;
+        bool mirrorY = rng.Next(2) == 1;
+        int turnPhase = rng.Next(3);
+        float seedSpacingJitter = 0.88f + (float)rng.NextDouble() * 0.24f; // [0.88, 1.12]
+
+        // Start across varied playfield quadrants rather than always hovering near dead center
         double initAngle = rng.NextDouble() * System.Math.PI * 2.0;
-        float initOffset = 35f + (float)rng.NextDouble() * 55f;
+        float initRadiusX = (maxX - minX) * (0.14f + (float)rng.NextDouble() * 0.30f);
+        float initRadiusY = (maxY - minY) * (0.14f + (float)rng.NextDouble() * 0.30f);
         Vector2 cursorPos = ClampToSafe(
-            PlayfieldCenter + new Vector2(initOffset * MathF.Cos((float)initAngle), initOffset * MathF.Sin((float)initAngle)),
+            PlayfieldCenter + new Vector2(initRadiusX * MathF.Cos((float)initAngle), initRadiusY * MathF.Sin((float)initAngle)),
             minX, maxX, minY, maxY);
 
-        double heading = initAngle + System.Math.PI * 0.5 + (rng.NextDouble() - 0.5) * 0.5;
-        double angularVel = (rng.NextDouble() >= 0.5 ? 1.0 : -1.0) * (0.22 + rng.NextDouble() * 0.25);
+        double heading = initAngle + System.Math.PI * (0.45 + rng.NextDouble() * 0.85);
+        double angularVel = (rng.NextDouble() >= 0.5 ? 1.0 : -1.0) * (0.24 + rng.NextDouble() * 0.36);
 
         bool hasPrevNonSpinner = false;
         Vector2 prevNonSpinnerEndPos = cursorPos;
@@ -196,14 +205,32 @@ public sealed class FlowPlacer
                 }
                 else if (dt <= 350.0)
                 {
-                    float frac = 0.6f * evEnergy + 0.4f * (float)rng.NextDouble();
-                    targetDist = radius * (1.8f + 1.5f * frac) * spacingScale;
-                    if (angleSharpness >= 0.55f && evEnergy >= 0.32f)
+                    float frac = 0.55f * evEnergy + 0.45f * (float)rng.NextDouble();
+                    targetDist = radius * (1.8f + 1.5f * frac) * spacingScale * seedSpacingJitter;
+                    if (layoutStyle == 1 || (angleSharpness >= 0.55f && evEnergy >= 0.32f))
                     {
-                        // Authentic high-star osu! jump geometry: crisp triangles, stars & acute-angle zig-zags!
-                        double sharpTurn = (1.35 + 1.40 * angleSharpness) + (rng.NextDouble() - 0.5) * 0.50;
-                        double turnDir = (i % 2 == 0) ? 1.0 : -1.0;
+                        // Crisp zig-zag / alternating acute jumps
+                        double sharpTurn = (1.35 + 1.35 * System.Math.Max(angleSharpness, 0.45f)) + (rng.NextDouble() - 0.5) * 0.55;
+                        double turnDir = ((i + turnPhase) % 2 == 0) ? 1.0 : -1.0;
                         heading += turnDir * sharpTurn;
+                    }
+                    else if (layoutStyle == 2)
+                    {
+                        // Triangular / star jump geometry (~120° steps)
+                        double triTurn = ((i + turnPhase) % 3 == 0 ? 2.15 : 1.75) + (rng.NextDouble() - 0.5) * 0.45;
+                        heading += (angularVel >= 0 ? 1.0 : -1.0) * triTurn;
+                    }
+                    else if (layoutStyle == 3)
+                    {
+                        // Perimeter orbit flow with smooth sweeping turns
+                        heading += angularVel * 1.45 + (rng.NextDouble() - 0.5) * 0.40;
+                    }
+                    else if (layoutStyle == 4)
+                    {
+                        // Asymmetric clusters: tight pairs followed by sudden directional leaps
+                        bool isClusterBreak = ((i + turnPhase) % 3) == 0;
+                        targetDist *= isClusterBreak ? 1.28f : 0.72f;
+                        heading += isClusterBreak ? ((rng.NextDouble() - 0.5) * 3.8) : (angularVel * 0.65);
                     }
                     else
                     {
@@ -214,19 +241,21 @@ public sealed class FlowPlacer
                 {
                     if (evEnergy >= 0.45f)
                     {
-                        float hiFrac = System.Math.Clamp((evEnergy - 0.45f) / 0.55f * 0.65f + (float)rng.NextDouble() * 0.35f, 0f, 1f);
-                        targetDist = radius * (3.5f + 1.8f * hiFrac) * spacingScale;
+                        float hiFrac = System.Math.Clamp((evEnergy - 0.45f) / 0.55f * 0.60f + (float)rng.NextDouble() * 0.40f, 0f, 1f);
+                        targetDist = radius * (3.4f + 1.9f * hiFrac) * spacingScale * seedSpacingJitter;
                         double turnMag = difficulty == DifficultyPreset.Easy
-                            ? 0.45 + rng.NextDouble() * 0.70
-                            : (1.15 + 1.25 * angleSharpness) + rng.NextDouble() * 0.95;
-                        double turnDir = angleSharpness >= 0.60f ? ((i % 2 == 0) ? 1.0 : -1.0) : (angularVel >= 0 ? 1.0 : -1.0);
+                            ? 0.55 + rng.NextDouble() * 0.90
+                            : (1.15 + 1.25 * angleSharpness) + rng.NextDouble() * 1.10;
+                        double turnDir = (layoutStyle is 1 or 2 || angleSharpness >= 0.60f)
+                            ? (((i + turnPhase) % 2 == 0) ? 1.0 : -1.0)
+                            : (angularVel >= 0 ? 1.0 : -1.0);
                         heading += turnDir * turnMag;
                     }
                     else
                     {
-                        float loFrac = System.Math.Clamp(evEnergy / 0.45f * 0.65f + (float)rng.NextDouble() * 0.35f, 0f, 1f);
-                        targetDist = radius * (2.0f + 1.4f * loFrac) * spacingScale;
-                        heading += angularVel * 1.2 + (rng.NextDouble() - 0.5) * (0.8 + 0.6 * angleSharpness);
+                        float loFrac = System.Math.Clamp(evEnergy / 0.45f * 0.60f + (float)rng.NextDouble() * 0.40f, 0f, 1f);
+                        targetDist = radius * (2.0f + 1.5f * loFrac) * spacingScale * seedSpacingJitter;
+                        heading += angularVel * (layoutStyle == 3 ? 1.6 : 1.2) + (rng.NextDouble() - 0.5) * (0.95 + 0.65 * angleSharpness);
                     }
                 }
 
@@ -324,8 +353,30 @@ public sealed class FlowPlacer
             }
         }
 
+        // Apply seed-driven global symmetry mirroring (preserves all safe bounds, distances & velocity caps!)
+        if (mirrorX || mirrorY)
+        {
+            for (int i = 0; i < objects.Count; i++)
+            {
+                HitObject obj = objects[i];
+                if (obj is Spinner)
+                    continue;
+
+                obj.Position = MirrorPoint(obj.Position, mirrorX, mirrorY);
+                if (obj is Slider sl)
+                {
+                    for (int c = 0; c < sl.ControlPoints.Count; c++)
+                        sl.ControlPoints[c] = MirrorPoint(sl.ControlPoints[c], mirrorX, mirrorY);
+                }
+            }
+        }
+
         return objects;
     }
+
+    private static Vector2 MirrorPoint(Vector2 p, bool mirrorX, bool mirrorY) => new(
+        mirrorX ? (PlayfieldTransform.PlayfieldWidth - p.X) : p.X,
+        mirrorY ? (PlayfieldTransform.PlayfieldHeight - p.Y) : p.Y);
 
     private static Slider BuildSafeSlider(
         SelectedNoteEvent ev,

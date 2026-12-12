@@ -155,8 +155,8 @@ public sealed unsafe class FontFallbackChain : IDisposable
         float advancePx = adv * logicalScale;
         float lsbPx = lsb * logicalScale;
 
-        // Supersample 2x beyond outScale (e.g. outScale=2 -> 4x4 SSAA!) for silky curves and crisp stems
-        const int ss = 2;
+        // 4x4 CPU supersampling (16 samples/pixel) for razor-crisp 1:1 UI glyphs with silky anti-aliased curves
+        int ss = height <= 44 ? 4 : 2;
         float renderScale = logicalScale * outScale * ss;
 
         int sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
@@ -182,8 +182,9 @@ public sealed unsafe class FontFallbackChain : IDisposable
             StbTrueType.stbtt_MakeCodepointBitmap(face.Info, outPtr, sw, sh, sw, renderScale, renderScale, codepoint);
         }
 
-        // Downsample 2x2 -> 1 with optical sRGB stem-darkening gamma so small UI text looks razor-crisp
-        float gamma = height <= 18 ? 0.74f : (height <= 28 ? 0.80f : 0.86f);
+        // Downsample ss x ss -> 1 with optical sRGB stem-darkening gamma calibrated for dark osu!lazer UI surfaces
+        float gamma = height <= 15 ? 0.68f : (height <= 22 ? 0.74f : (height <= 36 ? 0.80f : 0.88f));
+        float invDenom = 1f / (255f * ss * ss);
         byte[] pixels = new byte[w * h];
         for (int y = 0; y < h; y++)
         {
@@ -212,8 +213,11 @@ public sealed unsafe class FontFallbackChain : IDisposable
                 }
                 else
                 {
-                    float norm = sum / (255f * ss * ss);
-                    float sharpened = MathF.Pow(Math.Clamp(norm, 0f, 1f), gamma);
+                    float norm = Math.Clamp(sum * invDenom, 0f, 1f);
+                    float sharpened = MathF.Pow(norm, gamma);
+                    // Gentle contrast crispness for small UI text so stems look razor-sharp instead of fuzzy
+                    if (height <= 20 && sharpened > 0.08f && sharpened < 0.94f)
+                        sharpened = Math.Clamp((sharpened - 0.5f) * 1.12f + 0.5f, 0f, 1f);
                     pixels[y * w + x] = (byte)Math.Clamp((int)MathF.Round(sharpened * 255f), 0, 255);
                 }
             }

@@ -80,7 +80,9 @@ public sealed class GameplayScreen : IGameScreen
     private readonly double _w300;
     private readonly double _w100;
     private readonly double _w50;
+    private readonly double _firstObjectTimeMs;
     private readonly double _mapEndMs;
+    private bool _introSkipped;
 
     private GameplaySession _session;
     private PlayfieldTransform _playfield;
@@ -186,6 +188,7 @@ public sealed class GameplayScreen : IGameScreen
         _w100 = _playbackRate > 1.50 ? Math.Max(bw100, 56.0 * _playbackRate) : bw100;
         _w50 = _playbackRate > 1.50 ? Math.Max(bw50, 96.0 * _playbackRate) : bw50;
 
+        _firstObjectTimeMs = _sortedObjects.Length > 0 ? _sortedObjects[0].StartTimeMs : 0.0;
         double maxObjEnd = 1000.0;
         for (int i = 0; i < _sortedObjects.Length; i++)
         {
@@ -277,6 +280,13 @@ public sealed class GameplayScreen : IGameScreen
         // Pass unclamped real frame delta to SyncClock so FPS drops/spikes never desync the audio clock!
         _audio.UpdateClock(rawDtSec * 1000.0);
         double currentTimeMs = _audio.Clock.CurrentTimeMs;
+
+        // Allow skipping long intros (> 5s before first clickable note) with Spacebar
+        if (CanSkipIntro(currentTimeMs, out double keySkipTargetMs) && Raylib.IsKeyPressed(KeyboardKey.Space))
+        {
+            SkipIntroTo(keySkipTargetMs);
+            currentTimeMs = _audio.Clock.CurrentTimeMs;
+        }
 
         GameplayInputState input;
         if (_autoplayEnabled && _autoplay is not null)
@@ -379,9 +389,12 @@ public sealed class GameplayScreen : IGameScreen
         // 4. Edge-pinned modern HUD (no playfield borders!)
         RenderHud(tMs, theme, screenW, screenH);
 
-        // 5. Resume rewind indicator if active
+        // 5. Resume rewind indicator & Skip Intro button (> 5s lead-in before first note)
         if (!_isPaused && !_isFailed && _resumeTotalRewindMs > 1.0 && tMs < _resumeBannerUntilMs)
             RenderResumeCountdown(tMs, theme, screenW, screenH);
+
+        if (CanSkipIntro(tMs, out double btnSkipTargetMs))
+            RenderSkipIntroButton(screenW, screenH, theme, btnSkipTargetMs);
 
         // 6. Custom gameplay cursor (when not paused/failed) or modal overlays
         if (!_isPaused && !_isFailed)
@@ -430,6 +443,7 @@ public sealed class GameplayScreen : IGameScreen
         _isPaused = false;
         _isFailed = false;
         _completedTriggered = false;
+        _introSkipped = false;
         _finishOutroSec = 0.0;
         _resumeBannerUntilMs = double.NegativeInfinity;
         _resumeTotalRewindMs = 0.0;
@@ -1602,6 +1616,74 @@ public sealed class GameplayScreen : IGameScreen
             new Vector2(avgX, barY - 2f),
             new Vector2(avgX + 4.5f, barY - 9f),
             theme.SecondaryAccent);
+    }
+
+    private bool CanSkipIntro(double tMs, out double skipTargetMs)
+    {
+        skipTargetMs = 0.0;
+        if (_introSkipped || _isPaused || _isFailed || _sortedObjects.Length == 0)
+            return false;
+
+        if (_firstObjectTimeMs <= 5000.0)
+            return false;
+
+        skipTargetMs = _firstObjectTimeMs - Math.Max(2200.0, _preemptMs + 1000.0);
+        return skipTargetMs > 1000.0 && tMs >= -500.0 && tMs < skipTargetMs - 400.0;
+    }
+
+    private void SkipIntroTo(double targetMs)
+    {
+        _introSkipped = true;
+        double offset = double.IsFinite(_settings.GlobalAudioOffsetMs) ? _settings.GlobalAudioOffsetMs : 0.0;
+        double audioTargetMs = Math.Max(0.0, targetMs - offset);
+        _audio.Mixer.SeekMs(audioTargetMs);
+        _audio.Mixer.Play();
+        _audio.Clock.SeekTo(targetMs, musicAlreadyStarted: true);
+        _audio.Clock.Resume();
+        _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
+    }
+
+    private void RenderSkipIntroButton(int screenW, int screenH, UiTheme theme, double skipTargetMs)
+    {
+        float btnW = 248f;
+        float btnH = 52f;
+        float pulse = 0.5f + 0.5f * MathF.Sin((float)_bgTimeSec * 6.5f);
+        Rectangle rect = new(screenW - btnW - 28f, screenH - btnH - 42f, btnW, btnH);
+
+        Vector2 cursorScreen = _autoplayEnabled ? _autoplayCursorScreenPos : _input.VirtualCursorScreenPos;
+        bool hovered = UiPrimitives.CheckPointInParallelogram(cursorScreen, rect, 14f);
+        bool clicked = hovered && Raylib.IsMouseButtonPressed(MouseButton.Left);
+
+        UiPrimitives.DrawParallelogram(
+            new Rectangle(rect.X - 3f, rect.Y - 2f, rect.Width + 6f, rect.Height + 4f),
+            14f,
+            UiTheme.WithAlpha(theme.PrimaryAccent, 0.18f + 0.16f * pulse));
+
+        UiPrimitives.DrawParallelogram(
+            rect,
+            14f,
+            UiTheme.WithAlpha(hovered ? UiTheme.LerpColor(theme.PanelFill, theme.PrimaryAccent, 0.35f) : theme.PanelFill, 0.92f));
+        UiPrimitives.DrawParallelogramLines(
+            rect,
+            14f,
+            hovered ? 2.2f : 1.5f,
+            hovered ? Color.White : theme.PrimaryAccent);
+
+        _fonts.DrawTextCentered(
+            "PULAR INTRO  >>",
+            new Vector2(rect.X + rect.Width * 0.5f, rect.Y + rect.Height * 0.38f),
+            17,
+            Color.White,
+            bold: true);
+        _fonts.DrawTextCentered(
+            "Pressione Espaço ou clique",
+            new Vector2(rect.X + rect.Width * 0.5f, rect.Y + rect.Height * 0.74f),
+            11,
+            theme.SecondaryAccent,
+            bold: true);
+
+        if (clicked)
+            SkipIntroTo(skipTargetMs);
     }
 
     private void RenderResumeCountdown(double tMs, UiTheme theme, int screenW, int screenH)

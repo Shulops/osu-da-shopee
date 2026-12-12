@@ -129,6 +129,8 @@ internal static class Program
 
             bool exitRequested = false;
             MainMenuScreen? mainMenu = null;
+            var updateChecker = new GitHubUpdateChecker();
+            updateChecker.StartBackgroundCheck();
 
             songSelect = new SongSelectScreen(
                 store,
@@ -165,7 +167,8 @@ internal static class Program
                 },
                 onOpenSettings: () => screens.OpenOverlay(settingsOverlay),
                 onQuit: () => exitRequested = true,
-                getSongCount: () => songSelect.SongCount);
+                getSongCount: () => songSelect.SongCount,
+                updateChecker: updateChecker);
 
             screens.SetScreenImmediate(mainMenu);
 

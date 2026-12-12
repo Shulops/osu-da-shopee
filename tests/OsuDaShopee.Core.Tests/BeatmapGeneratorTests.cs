@@ -923,4 +923,32 @@ public class BeatmapGeneratorTests
         Assert.True(quietSpamCount <= 1, $"Expected quiet breakdown to reject weak ripples, got {quietSpamCount} phantom notes.");
         Assert.True(hardEvents.Count <= 14, $"Expected clean beat hits without weak 1/4 hi-hat spam, got {hardEvents.Count} notes.");
     }
+
+    [Fact]
+    public void FocusModesAndNewLayout_ProduceDistinctMapsAcrossModesAndSeeds()
+    {
+        float[] samples = SynthesizeRich30SecondTrack140Bpm();
+        var pipeline = new BeatmapGeneratorPipeline();
+
+        BeatmapGenerationResult autoRes = pipeline.GenerateFromMonoPcm(samples, SampleRate, seed: 101, focusMode: BeatmapFocusMode.Auto);
+        var (vocalMaps, _) = pipeline.RegenerateFullSetWithSeed(autoRes.Features, autoRes.Tempo, newSeed: 101, focusMode: BeatmapFocusMode.Vocals);
+        var (beatMaps, _) = pipeline.RegenerateFullSetWithSeed(autoRes.Features, autoRes.Tempo, newSeed: 101, focusMode: BeatmapFocusMode.Beat);
+        var (newLayoutMaps, _) = pipeline.RegenerateFullSetWithSeed(autoRes.Features, autoRes.Tempo, newSeed: 987654, focusMode: BeatmapFocusMode.Auto);
+
+        Assert.Contains("Automático", autoRes.Beatmaps[DifficultyPreset.Normal].Creator);
+        Assert.Contains("Voz", vocalMaps[DifficultyPreset.Normal].Creator);
+        Assert.Contains("Batida", beatMaps[DifficultyPreset.Normal].Creator);
+
+        // Two different seeds ("Novo Layout") must produce substantially different object positions
+        Beatmap mapA = autoRes.Beatmaps[DifficultyPreset.Normal];
+        Beatmap mapB = newLayoutMaps[DifficultyPreset.Normal];
+        int sharedCount = System.Math.Min(mapA.Objects.Count, mapB.Objects.Count);
+        Assert.True(sharedCount >= 10);
+
+        double totalDist = 0.0;
+        for (int i = 0; i < sharedCount; i++)
+            totalDist += Vector2.Distance(mapA.Objects[i].Position, mapB.Objects[i].Position);
+        double avgShift = totalDist / sharedCount;
+        Assert.True(avgShift >= 65.0, $"Expected Novo Layout to vary positions substantially (avgShift={avgShift:F1}px)");
+    }
 }

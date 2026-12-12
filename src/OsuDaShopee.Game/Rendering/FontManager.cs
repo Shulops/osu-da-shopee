@@ -11,7 +11,7 @@ namespace OsuDaShopee.Game.Rendering;
 public sealed class FontManager : IDisposable
 {
     public const int AtlasSize = 4096;
-    private const int RasterScale = 2; // 2x HiDPI atlas (backed by 4x SSAA) -> silky hardware bilinear downsampling
+    private const int RasterScale = 1; // Exact 1:1 native screen-pixel atlas (backed by 4x4 CPU SSAA) -> zero GPU bilinear blur!
     private const int GlyphPadding = 3;
     private const int MinFontSize = 8;
     private const int MaxFontSize = 160;
@@ -46,7 +46,7 @@ public sealed class FontManager : IDisposable
         int size = Math.Clamp(fontSize, MinFontSize, MaxFontSize);
         (float ascent, _, float lineHeight) = _fallbackChain.GetVerticalMetrics(size, bold);
 
-        float penX = pos.X;
+        float penX = MathF.Round(pos.X);
         float baselineY = MathF.Round(pos.Y + ascent);
         int prevCodepoint = -1;
         const float invScale = 1f / RasterScale;
@@ -58,7 +58,7 @@ public sealed class FontManager : IDisposable
 
             if (rune.Value == '\n')
             {
-                penX = pos.X;
+                penX = MathF.Round(pos.X);
                 baselineY = MathF.Round(baselineY + lineHeight);
                 prevCodepoint = -1;
                 continue;
@@ -70,10 +70,11 @@ public sealed class FontManager : IDisposable
             CachedGlyph glyph = GetOrUploadGlyph(rune.Value, size, bold);
             if (glyph.Width > 0 && glyph.Height > 0)
             {
+                // Snap every glyph quad to exact integer screen pixels for razor-sharp 1:1 typography (osu!lazer crispness)
                 Rectangle src = new(glyph.AtlasX, glyph.AtlasY, glyph.Width, glyph.Height);
                 Rectangle dst = new(
-                    penX + glyph.OffsetX * invScale,
-                    baselineY + glyph.OffsetY * invScale,
+                    MathF.Round(penX + glyph.OffsetX * invScale),
+                    MathF.Round(baselineY + glyph.OffsetY * invScale),
                     glyph.Width * invScale,
                     glyph.Height * invScale);
                 Raylib.DrawTexturePro(_atlasTexture, src, dst, Vector2.Zero, 0f, color);
@@ -322,7 +323,7 @@ public sealed class FontManager : IDisposable
         Image blank = Raylib.GenImageColor(AtlasSize, AtlasSize, new Color(255, 255, 255, 0));
         Texture2D tex = Raylib.LoadTextureFromImage(blank);
         Raylib.UnloadImage(blank);
-        Raylib.SetTextureFilter(tex, TextureFilter.Bilinear);
+        Raylib.SetTextureFilter(tex, TextureFilter.Point);
         Raylib.SetTextureWrap(tex, TextureWrap.Clamp);
         return tex;
     }

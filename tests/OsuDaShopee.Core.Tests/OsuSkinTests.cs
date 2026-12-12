@@ -125,4 +125,41 @@ public class OsuSkinTests
                 Directory.Delete(tempRoot, recursive: true);
         }
     }
+
+    [Fact]
+    public void OsuSkinStore_ImportOsk_ResilientToMacOsMetadataAndInvalidWindowsChars()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"ods-skin-weird-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+
+        try
+        {
+            string oskPath = Path.Combine(tempRoot, "WeirdSkin.osk");
+            using (var archive = ZipFile.Open(oskPath, ZipArchiveMode.Create))
+            {
+                var macEntry = archive.CreateEntry("__MACOSX/._skin.ini");
+                using (var w = new StreamWriter(macEntry.Open())) w.Write("junk");
+
+                var weirdEntry = archive.CreateEntry("extras/readme:info?.txt");
+                using (var w = new StreamWriter(weirdEntry.Open())) w.Write("sanitized");
+
+                var iniEntry = archive.CreateEntry("skin.ini");
+                using (var w = new StreamWriter(iniEntry.Open())) w.Write(SampleSkinIni);
+
+                var hcEntry = archive.CreateEntry("hitcircle.png");
+                using (var s = hcEntry.Open()) s.Write([137, 80, 78, 71]);
+            }
+
+            var store = new OsuSkinStore(Path.Combine(tempRoot, "AppRoot"));
+            InstalledSkinInfo imported = store.ImportOsk(oskPath);
+
+            Assert.Equal("WhiteCat 2.0 (CK)", imported.DisplayName);
+            Assert.True(File.Exists(Path.Combine(imported.FolderPath, "hitcircle.png")));
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
 }

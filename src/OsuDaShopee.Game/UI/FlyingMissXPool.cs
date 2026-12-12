@@ -79,7 +79,7 @@ public sealed class FlyingMissXPool
             Gravity = BaseGravityPxPerSec2 * safeScale,
             RotationDeg = startAngleDeg,
             AngularVelocityDeg = angularVelDeg,
-            BaseHalfSizePx = 22f * safeScale,
+            BaseHalfSizePx = 5.5f * safeScale,
             AgeSec = 0f,
             DurationSec = duration,
             Active = true
@@ -160,7 +160,7 @@ public sealed class FlyingMissXPool
 
             float scale = EvaluateScale(item.AgeSec, item.DurationSec);
             float armHalf = item.BaseHalfSizePx * scale;
-            float stroke = MathF.Max(3.6f, armHalf * 0.28f);
+            float stroke = MathF.Max(1.6f, armHalf * 0.30f);
 
             float rad = item.RotationDeg * (MathF.PI / 180f);
             float cos = MathF.Cos(rad);

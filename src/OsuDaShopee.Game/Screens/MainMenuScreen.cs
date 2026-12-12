@@ -1,6 +1,7 @@
 using System.Numerics;
 using OsuDaShopee.Audio;
 using OsuDaShopee.Core.Settings;
+using OsuDaShopee.Game.Platform;
 using OsuDaShopee.Game.Rendering;
 using OsuDaShopee.Game.UI;
 using Raylib_cs;
@@ -28,6 +29,7 @@ public sealed class MainMenuScreen : IGameScreen
     private readonly Action _onOpenSettings;
     private readonly Action _onQuit;
     private readonly Func<int>? _getSongCount;
+    private readonly GitHubUpdateChecker? _updateChecker;
 
     private readonly ParallaxController _parallax = new();
     private readonly FloatingTriangle[] _triangles = new FloatingTriangle[TriangleCount];
@@ -54,7 +56,8 @@ public sealed class MainMenuScreen : IGameScreen
         Action onImport,
         Action onOpenSettings,
         Action onQuit,
-        Func<int>? getSongCount = null)
+        Func<int>? getSongCount = null,
+        GitHubUpdateChecker? updateChecker = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(themes);
@@ -78,6 +81,7 @@ public sealed class MainMenuScreen : IGameScreen
         _onOpenSettings = onOpenSettings;
         _onQuit = onQuit;
         _getSongCount = getSongCount;
+        _updateChecker = updateChecker;
 
         InitializeTriangles();
     }
@@ -194,8 +198,10 @@ public sealed class MainMenuScreen : IGameScreen
         // 2. Drifting osu!lazer geometric triangles layer (intermediate parallax plane)
         RenderFloatingTriangles(screenW, screenH, midOffset, theme);
 
-        // 3. Subtle sheared diagonal top & bottom accent ribbons
+        // 3. Subtle sheared diagonal top & bottom accent ribbons + Update Banner (if newer version exists!)
         RenderTopAndBottomBars(screenW, screenH, theme, blocked);
+        if (_updateChecker?.AvailableUpdate is { } updateInfo)
+            RenderUpdateNotificationBanner(screenW, theme, updateInfo, blocked);
 
         // 4. Interactive Central Emblem + Fanning Sheared Parallelogram Buttons
         float expandEased = UiMotion.OutQuint(_expandRaw01);
@@ -514,11 +520,77 @@ public sealed class MainMenuScreen : IGameScreen
             theme.TextMuted);
 
         _fonts.DrawTextRight(
-            "OSU DA SHOPEE  ·  DSP v4 + osu!lazer UI",
+            $"OSU DA SHOPEE v{AppVersionInfo.CurrentVersion}  ·  DSP v4 + osu!lazer UI",
             new Vector2(screenW - 22f, footY + 12f),
             13,
             UiTheme.WithAlpha(theme.PrimaryAccent, 0.90f),
             bold: true);
+    }
+
+    private void RenderUpdateNotificationBanner(int screenW, UiTheme theme, UpdateAvailableInfo update, bool blocked)
+    {
+        float bannerW = Math.Clamp(screenW - 64f, 640f, 1080f);
+        float bannerH = 68f;
+        float bannerX = (screenW - bannerW) * 0.5f;
+        float bannerY = 66f;
+        Rectangle rect = new(bannerX, bannerY, bannerW, bannerH);
+
+        Color gold = new(0xFF, 0xCC, 0x22, 255);
+        UiPrimitives.DrawGlassPanel(rect, theme, radius: 14f, highlighted: true, accentOverride: gold, opaqueBackdrop: true);
+
+        // Left glowing accent pill
+        Raylib.DrawRectangleRounded(new Rectangle(rect.X + 8f, rect.Y + 12f, 5f, rect.Height - 24f), 0.5f, 4, gold);
+
+        float dismissW = 86f;
+        float downloadW = 198f;
+        float btnH = 38f;
+        float btnY = rect.Y + (rect.Height - btnH) * 0.5f;
+
+        Rectangle dismissRect = new(rect.X + rect.Width - 14f - dismissW, btnY, dismissW, btnH);
+        Rectangle downloadRect = new(dismissRect.X - 10f - downloadW, btnY, downloadW, btnH);
+
+        float textX = rect.X + 24f;
+        float textMaxW = MathF.Max(180f, downloadRect.X - textX - 16f);
+
+        string title = _fonts.TruncateWithEllipsis(
+            $"NOVA VERSÃO DISPONÍVEL: {update.LatestTag}  (atual: v{update.CurrentVersion})",
+            15,
+            textMaxW,
+            bold: true);
+        _fonts.DrawText(title, new Vector2(textX, rect.Y + 13f), 15, gold, bold: true);
+
+        string instruction = _fonts.TruncateWithEllipsis(
+            "Como atualizar: baixe o novo OsuDaShopee.exe e substitua o .exe antigo na pasta do jogo (suas músicas e skins continuam salvas!).",
+            12,
+            textMaxW);
+        _fonts.DrawText(instruction, new Vector2(textX, rect.Y + 38f), 12, theme.TextPrimary);
+
+        if (UiPrimitives.DrawButton(
+                downloadRect,
+                "Baixar Nova Versão",
+                _fonts,
+                theme,
+                isPrimary: true,
+                accentOverride: theme.SecondaryAccent,
+                audio: _audio,
+                fontSize: 13,
+                enabled: !blocked) && !blocked)
+        {
+            _updateChecker?.OpenDownloadInBrowser();
+        }
+
+        if (UiPrimitives.DrawButton(
+                dismissRect,
+                "Depois",
+                _fonts,
+                theme,
+                isPrimary: false,
+                audio: _audio,
+                fontSize: 13,
+                enabled: !blocked) && !blocked)
+        {
+            _updateChecker?.Dismiss();
+        }
     }
 
     private void InitializeTriangles()

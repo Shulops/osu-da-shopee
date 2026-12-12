@@ -128,13 +128,15 @@ public sealed class OnsetSelector
     public List<SelectedNoteEvent> Select(
         SpectralFeatures features,
         TempoAnalysisResult tempo,
-        DifficultyPreset difficulty) =>
-        Select(features, tempo, OnsetSelectionProfile.FromPreset(difficulty));
+        DifficultyPreset difficulty,
+        BeatmapFocusMode focusMode = BeatmapFocusMode.Auto) =>
+        Select(features, tempo, OnsetSelectionProfile.FromPreset(difficulty), focusMode);
 
     public List<SelectedNoteEvent> Select(
         SpectralFeatures features,
         TempoAnalysisResult tempo,
-        OnsetSelectionProfile profile)
+        OnsetSelectionProfile profile,
+        BeatmapFocusMode focusMode = BeatmapFocusMode.Auto)
     {
         ArgumentNullException.ThrowIfNull(features);
         ArgumentNullException.ThrowIfNull(tempo);
@@ -199,8 +201,8 @@ public sealed class OnsetSelector
             timingPoints,
             maxPerc);
 
-        // 2. Build vocal/melody-led sing-along onset signal per difficulty
-        float[] signal = BuildDifficultySignal(difficulty, n, kick, snare, high, melody, vocal, kickGain, snareGain, highGain, melodyGain, vocalGain);
+        // 2. Build focus-aware onset signal per difficulty (Auto / Vocals / Beat)
+        float[] signal = BuildDifficultySignal(difficulty, focusMode, n, kick, snare, high, melody, vocal, kickGain, snareGain, highGain, melodyGain, vocalGain);
         float maxSig = MaxValue(signal);
         if (maxSig < 1e-4f && spinners.Count == 0)
             return new List<SelectedNoteEvent>();
@@ -219,27 +221,60 @@ public sealed class OnsetSelector
             weightMultiplier: 1.0f,
             rawCandidates);
 
-        // Dedicated vocal/melody syllable peaks ensure quiet verses & sung phrases always sing along cleanly
-        if (vocalGain > 0f)
+        if (focusMode == BeatmapFocusMode.Vocals)
         {
-            float vocalFloor = MathF.Max(difficulty == DifficultyPreset.Easy ? 0.08f : 0.055f, profile.VocalFloorFrac * maxVocal);
-            CollectAdaptivePeaks(vocal, frameDurationMs, durationMs, profile.VocalKStd, vocalFloor, profile.MinProminenceRatio, vocalGain * 1.18f, rawCandidates);
-        }
-
-        if (difficulty != DifficultyPreset.Easy)
-        {
-            if (melodyGain > 0f)
-                CollectAdaptivePeaks(melody, frameDurationMs, durationMs, profile.BandKStd, MathF.Max(0.06f, profile.BandFloorFrac * maxMelody), profile.MinProminenceRatio, melodyGain * 0.95f, rawCandidates);
-
-            if (snareGain > 0f)
-                CollectAdaptivePeaks(snare, frameDurationMs, durationMs, profile.BandKStd + 0.08f, MathF.Max(0.065f, (profile.BandFloorFrac + 0.03f) * maxSnare), profile.MinProminenceRatio, snareGain * 0.90f, rawCandidates);
-
-            // Only harvest genuinely prominent bright/percussive attacks relative to overall track percussion
-            // (prevents continuous quiet hi-hat / shaker / sibilance fuzz from being amplified into fake notes!)
-            if (highGain > 0f && profile.AllowBursts)
+            // Vocals focus: harvest vocal syllable attacks & melodic phrasing strongly, ignore drum-only hits
+            if (vocalGain > 0f)
             {
-                float highFloor = MathF.Max(0.08f, MathF.Max(profile.HighFloorFrac * maxHigh, 0.24f * maxPerc));
-                CollectAdaptivePeaks(high, frameDurationMs, durationMs, profile.HighKStd, highFloor, MathF.Max(0.32f, profile.MinProminenceRatio + 0.06f), highGain * 0.65f, rawCandidates);
+                float vocalFloor = MathF.Max(difficulty == DifficultyPreset.Easy ? 0.065f : 0.045f, profile.VocalFloorFrac * 0.85f * maxVocal);
+                CollectAdaptivePeaks(vocal, frameDurationMs, durationMs, MathF.Max(0.70f, profile.VocalKStd - 0.12f), vocalFloor, MathF.Max(0.22f, profile.MinProminenceRatio - 0.04f), vocalGain * 1.45f, rawCandidates);
+            }
+            if (melodyGain > 0f)
+            {
+                CollectAdaptivePeaks(melody, frameDurationMs, durationMs, profile.BandKStd, MathF.Max(0.05f, profile.BandFloorFrac * 0.90f * maxMelody), profile.MinProminenceRatio, melodyGain * 1.15f, rawCandidates);
+            }
+        }
+        else if (focusMode == BeatmapFocusMode.Beat)
+        {
+            // Beat focus: harvest strong kick, snare, and percussive attacks exclusively
+            if (kickGain > 0f)
+            {
+                float kickFloor = MathF.Max(difficulty == DifficultyPreset.Easy ? 0.075f : 0.050f, profile.BandFloorFrac * 0.85f * maxKick);
+                CollectAdaptivePeaks(kick, frameDurationMs, durationMs, MathF.Max(0.75f, profile.BandKStd - 0.12f), kickFloor, profile.MinProminenceRatio, kickGain * 1.40f, rawCandidates);
+            }
+            if (snareGain > 0f)
+            {
+                float snareFloor = MathF.Max(0.055f, profile.BandFloorFrac * 0.90f * maxSnare);
+                CollectAdaptivePeaks(snare, frameDurationMs, durationMs, profile.BandKStd, snareFloor, profile.MinProminenceRatio, snareGain * 1.25f, rawCandidates);
+            }
+            if (difficulty != DifficultyPreset.Easy && highGain > 0f && profile.AllowBursts)
+            {
+                float highFloor = MathF.Max(0.075f, MathF.Max(profile.HighFloorFrac * maxHigh, 0.22f * maxPerc));
+                CollectAdaptivePeaks(high, frameDurationMs, durationMs, profile.HighKStd, highFloor, MathF.Max(0.30f, profile.MinProminenceRatio + 0.04f), highGain * 0.82f, rawCandidates);
+            }
+        }
+        else
+        {
+            // Auto (balanced): vocal/melody-led sing-along combined with percussive groove
+            if (vocalGain > 0f)
+            {
+                float vocalFloor = MathF.Max(difficulty == DifficultyPreset.Easy ? 0.08f : 0.055f, profile.VocalFloorFrac * maxVocal);
+                CollectAdaptivePeaks(vocal, frameDurationMs, durationMs, profile.VocalKStd, vocalFloor, profile.MinProminenceRatio, vocalGain * 1.18f, rawCandidates);
+            }
+
+            if (difficulty != DifficultyPreset.Easy)
+            {
+                if (melodyGain > 0f)
+                    CollectAdaptivePeaks(melody, frameDurationMs, durationMs, profile.BandKStd, MathF.Max(0.06f, profile.BandFloorFrac * maxMelody), profile.MinProminenceRatio, melodyGain * 0.95f, rawCandidates);
+
+                if (snareGain > 0f)
+                    CollectAdaptivePeaks(snare, frameDurationMs, durationMs, profile.BandKStd + 0.08f, MathF.Max(0.065f, (profile.BandFloorFrac + 0.03f) * maxSnare), profile.MinProminenceRatio, snareGain * 0.90f, rawCandidates);
+
+                if (highGain > 0f && profile.AllowBursts)
+                {
+                    float highFloor = MathF.Max(0.08f, MathF.Max(profile.HighFloorFrac * maxHigh, 0.24f * maxPerc));
+                    CollectAdaptivePeaks(high, frameDurationMs, durationMs, profile.HighKStd, highFloor, MathF.Max(0.32f, profile.MinProminenceRatio + 0.06f), highGain * 0.65f, rawCandidates);
+                }
             }
         }
 
@@ -280,7 +315,8 @@ public sealed class OnsetSelector
         if (profile.AllowBursts)
             ioiFiltered = CapHardBurstsAndMarkStreams(ioiFiltered, timingPoints, profile.MaxBurstLength);
 
-        // 8. Merge circles + spinners chronologically, then build sing-along Sliders (with vocal sustain absorption)
+        // 8. Merge circles + spinners chronologically, then build Sliders tailored to focus mode
+        float effectiveVocalGain = focusMode == BeatmapFocusMode.Beat ? 0f : vocalGain;
         return BuildFinalEvents(
             ioiFiltered,
             spinners,
@@ -294,7 +330,7 @@ public sealed class OnsetSelector
             macro2,
             centroid,
             maxPerc,
-            vocalGain);
+            effectiveVocalGain);
     }
 
     private static List<SpinnerCandidate> DetectSpinnerPlateaus(
@@ -422,6 +458,7 @@ public sealed class OnsetSelector
 
     private static float[] BuildDifficultySignal(
         DifficultyPreset difficulty,
+        BeatmapFocusMode focusMode,
         int n,
         float[] kick,
         float[] snare,
@@ -443,13 +480,36 @@ public sealed class OnsetSelector
             float m = melody[t] * melodyGain;
             float v = vocal[t] * vocalGain;
 
-            signal[t] = difficulty switch
+            if (focusMode == BeatmapFocusMode.Vocals)
             {
-                DifficultyPreset.Easy => 1.00f * k + 0.55f * s + 1.38f * v + 0.75f * m,
-                DifficultyPreset.Normal => 0.92f * k + 0.88f * s + 1.55f * v + 1.02f * m + 0.14f * h,
-                DifficultyPreset.Hard => 0.98f * k + 1.00f * s + 1.62f * v + 1.08f * m + 0.26f * h,
-                _ => 0.92f * k + 0.88f * s + 1.55f * v + 1.02f * m
-            };
+                signal[t] = difficulty switch
+                {
+                    DifficultyPreset.Easy => 2.15f * v + 1.05f * m + 0.16f * k + 0.10f * s,
+                    DifficultyPreset.Normal => 2.25f * v + 1.22f * m + 0.14f * k + 0.12f * s,
+                    DifficultyPreset.Hard => 2.35f * v + 1.32f * m + 0.12f * k + 0.14f * s + 0.06f * h,
+                    _ => 2.25f * v + 1.20f * m + 0.14f * k + 0.12f * s
+                };
+            }
+            else if (focusMode == BeatmapFocusMode.Beat)
+            {
+                signal[t] = difficulty switch
+                {
+                    DifficultyPreset.Easy => 2.05f * k + 1.10f * s + 0.08f * m,
+                    DifficultyPreset.Normal => 1.88f * k + 1.55f * s + 0.28f * h + 0.08f * m,
+                    DifficultyPreset.Hard => 1.92f * k + 1.68f * s + 0.52f * h + 0.10f * m,
+                    _ => 1.88f * k + 1.55f * s + 0.28f * h
+                };
+            }
+            else
+            {
+                signal[t] = difficulty switch
+                {
+                    DifficultyPreset.Easy => 1.00f * k + 0.55f * s + 1.38f * v + 0.75f * m,
+                    DifficultyPreset.Normal => 0.92f * k + 0.88f * s + 1.55f * v + 1.02f * m + 0.14f * h,
+                    DifficultyPreset.Hard => 0.98f * k + 1.00f * s + 1.62f * v + 1.08f * m + 0.26f * h,
+                    _ => 0.92f * k + 0.88f * s + 1.55f * v + 1.02f * m
+                };
+            }
         }
         return signal;
     }

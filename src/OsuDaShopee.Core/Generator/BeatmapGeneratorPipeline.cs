@@ -49,7 +49,8 @@ public sealed class BeatmapGeneratorPipeline
         ReadOnlySpan<float> monoSamples,
         int sampleRate,
         int seed,
-        Action<GenerationProgress>? onProgress = null)
+        Action<GenerationProgress>? onProgress = null,
+        BeatmapFocusMode focusMode = BeatmapFocusMode.Auto)
     {
         onProgress?.Invoke(new GenerationProgress("Analyzing Spectrum", 0f));
 
@@ -69,7 +70,8 @@ public sealed class BeatmapGeneratorPipeline
             onProgress,
             baseProgress: 0.52f,
             spanProgress: 0.14f,
-            emitComplete: false);
+            emitComplete: false,
+            focusMode: focusMode);
 
         List<Beatmap> ladder = GenerateStarLadderInternal(
             features,
@@ -77,7 +79,8 @@ public sealed class BeatmapGeneratorPipeline
             seed,
             onProgress,
             baseProgress: 0.66f,
-            spanProgress: 0.34f);
+            spanProgress: 0.34f,
+            focusMode: focusMode);
 
         return new BeatmapGenerationResult(tempo, features, classicBeatmaps)
         {
@@ -89,7 +92,8 @@ public sealed class BeatmapGeneratorPipeline
         SpectralFeatures features,
         TempoAnalysisResult tempo,
         int newSeed,
-        Action<GenerationProgress>? onProgress = null)
+        Action<GenerationProgress>? onProgress = null,
+        BeatmapFocusMode focusMode = BeatmapFocusMode.Auto)
     {
         ArgumentNullException.ThrowIfNull(features);
         ArgumentNullException.ThrowIfNull(tempo);
@@ -101,14 +105,16 @@ public sealed class BeatmapGeneratorPipeline
             onProgress,
             baseProgress: 0.0f,
             spanProgress: 1.0f,
-            emitComplete: true);
+            emitComplete: true,
+            focusMode: focusMode);
     }
 
     public (Dictionary<DifficultyPreset, Beatmap> ClassicBeatmaps, List<Beatmap> AllBeatmaps) RegenerateFullSetWithSeed(
         SpectralFeatures features,
         TempoAnalysisResult tempo,
         int newSeed,
-        Action<GenerationProgress>? onProgress = null)
+        Action<GenerationProgress>? onProgress = null,
+        BeatmapFocusMode focusMode = BeatmapFocusMode.Auto)
     {
         ArgumentNullException.ThrowIfNull(features);
         ArgumentNullException.ThrowIfNull(tempo);
@@ -120,7 +126,8 @@ public sealed class BeatmapGeneratorPipeline
             onProgress,
             baseProgress: 0.0f,
             spanProgress: 0.25f,
-            emitComplete: false);
+            emitComplete: false,
+            focusMode: focusMode);
 
         List<Beatmap> ladder = GenerateStarLadderInternal(
             features,
@@ -128,7 +135,8 @@ public sealed class BeatmapGeneratorPipeline
             newSeed,
             onProgress,
             baseProgress: 0.25f,
-            spanProgress: 0.75f);
+            spanProgress: 0.75f,
+            focusMode: focusMode);
 
         return (classic, ladder);
     }
@@ -140,7 +148,8 @@ public sealed class BeatmapGeneratorPipeline
         Action<GenerationProgress>? onProgress,
         float baseProgress,
         float spanProgress,
-        bool emitComplete)
+        bool emitComplete,
+        BeatmapFocusMode focusMode = BeatmapFocusMode.Auto)
     {
         DifficultyPreset[] presets =
         [
@@ -158,8 +167,8 @@ public sealed class BeatmapGeneratorPipeline
             onProgress?.Invoke(new GenerationProgress($"Generating {preset}", stageProgress));
 
             (float ar, float cs, float od, float hp, float sv) = GetPresetParameters(preset);
-            List<SelectedNoteEvent> selected = _onsetSelector.Select(features, tempo, preset);
-            int diffSeed = unchecked(seed + ((int)preset * 1009));
+            List<SelectedNoteEvent> selected = _onsetSelector.Select(features, tempo, preset, focusMode);
+            int diffSeed = unchecked(seed + ((int)preset * 1009) + ((int)focusMode * 7919));
             List<HitObject> placed = _flowPlacer.Place(selected, tempo, preset, cs, sv, diffSeed);
 
             var timingPoints = tempo.TimingPoints is { Count: > 0 }
@@ -171,7 +180,7 @@ public sealed class BeatmapGeneratorPipeline
                 Id = $"generated-{preset.ToString().ToLowerInvariant()}-{seed}",
                 Difficulty = preset,
                 DifficultyName = preset.ToString(),
-                Creator = "IA DSP v4",
+                Creator = FormatCreatorLabel(focusMode),
                 Ar = ar,
                 Cs = cs,
                 Od = od,
@@ -200,7 +209,8 @@ public sealed class BeatmapGeneratorPipeline
         int seed,
         Action<GenerationProgress>? onProgress,
         float baseProgress,
-        float spanProgress)
+        float spanProgress,
+        BeatmapFocusMode focusMode = BeatmapFocusMode.Auto)
     {
         StarTierSpec[] specs = BuildStarTierSpecs();
         var results = new List<Beatmap>(specs.Length);
@@ -216,11 +226,12 @@ public sealed class BeatmapGeneratorPipeline
             float stageProgress = baseProgress + spanProgress * ((i + 0.5f) / specs.Length);
             onProgress?.Invoke(new GenerationProgress($"Generating {spec.Name} ({spec.TargetStarRating:F0}★)", stageProgress));
 
-            int tierSeed = unchecked(seed + (spec.TierNumber * 1009) + 37);
+            int tierSeed = unchecked(seed + (spec.TierNumber * 1009) + ((int)focusMode * 7919) + 37);
             double desiredSr = i == 0
                 ? spec.TargetStarRating
                 : System.Math.Max(spec.TargetStarRating, prevSr + 0.55);
-            Beatmap map = BuildCalibratedTierMap(features, tempo, baseTimingPoints, spec, desiredSr, tierSeed, seed);
+            Beatmap map = BuildCalibratedTierMap(features, tempo, baseTimingPoints, spec, desiredSr, tierSeed, seed, focusMode);
+            map.Creator = FormatCreatorLabel(focusMode);
 
             prevSr = map.StarRating;
             results.Add(map);
@@ -230,6 +241,13 @@ public sealed class BeatmapGeneratorPipeline
         return results;
     }
 
+    private static string FormatCreatorLabel(BeatmapFocusMode focusMode) => focusMode switch
+    {
+        BeatmapFocusMode.Vocals => "IA DSP v4 · Voz/Canto",
+        BeatmapFocusMode.Beat => "IA DSP v4 · Batida",
+        _ => "IA DSP v4 · Automático"
+    };
+
     private Beatmap BuildCalibratedTierMap(
         SpectralFeatures features,
         TempoAnalysisResult tempo,
@@ -237,9 +255,10 @@ public sealed class BeatmapGeneratorPipeline
         StarTierSpec spec,
         double targetSr,
         int tierSeed,
-        int setSeed)
+        int setSeed,
+        BeatmapFocusMode focusMode = BeatmapFocusMode.Auto)
     {
-        List<SelectedNoteEvent> events = _onsetSelector.Select(features, tempo, spec.OnsetProfile);
+        List<SelectedNoteEvent> events = _onsetSelector.Select(features, tempo, spec.OnsetProfile, focusMode);
         Beatmap bestMap = PlaceAndScore(events, tempo, baseTimingPoints, spec, spec.BasePlacement, tierSeed, setSeed);
 
         // On silent or near-empty clips, never hallucinate notes or waste calibration cycles.
@@ -268,7 +287,7 @@ public sealed class BeatmapGeneratorPipeline
                 ReduceChorusSliders = true
             };
 
-            List<SelectedNoteEvent> chorusEvents = _onsetSelector.Select(features, tempo, denseChorusProfile);
+            List<SelectedNoteEvent> chorusEvents = _onsetSelector.Select(features, tempo, denseChorusProfile, focusMode);
             if (chorusEvents.Count >= events.Count)
             {
                 PlacementProfile boostedPlacement = spec.BasePlacement with
