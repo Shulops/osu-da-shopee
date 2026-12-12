@@ -210,8 +210,8 @@ public static class UiPrimitives
                 Color vivid = UiTheme.LerpColor(accent, secondary, active ? 0.34f : 0.18f);
                 fill = UiTheme.LerpColor(theme.PanelFill, vivid, active ? 0.88f : 0.74f);
                 border = active ? Color.White : accent;
-                textCol = theme.Id == VisualThemeId.NeonGlass ? new Color(8, 12, 22, 255) : Color.White;
-                if (theme.Id == VisualThemeId.NeonGlass && isDanger)
+                textCol = Color.White;
+                if (theme.Id == VisualThemeId.NeonGlass && !isDanger)
                     textCol = Color.White;
             }
         }
@@ -423,22 +423,27 @@ public static class UiPrimitives
         bool dragging = activeDragId == controlId;
         float norm = Math.Clamp((current - safeMin) / span, 0f, 1f);
 
-        // Top row: label (left) + value readout (right)
-        Vector2 valSize = font.MeasureText(valueText, 14, bold: true);
-        float labelMaxW = MathF.Max(24f, rect.Width - padX * 2f - valSize.X - 12f);
+        // Top row: label (left) + pill value readout (right)
+        Vector2 valSize = font.MeasureText(valueText, 13, bold: true);
+        float pillW = valSize.X + 16f;
+        float labelMaxW = MathF.Max(24f, rect.Width - padX * 2f - pillW - 10f);
         string safeLabel = font.TruncateWithEllipsis(label, 15, labelMaxW);
 
         font.DrawText(safeLabel, new Vector2(trackX, rect.Y + 5f), 15, UiTheme.WithAlpha(theme.TextPrimary, safeAlpha));
-        font.DrawTextRight(
+
+        Rectangle pillRect = new(rect.X + rect.Width - padX - pillW, rect.Y + 3f, pillW, 21f);
+        Color pillBg = UiTheme.WithAlpha(theme.PrimaryAccent, (dragging ? 0.28f : 0.16f) * safeAlpha);
+        Raylib.DrawRectangleRounded(pillRect, 0.5f, 6, pillBg);
+        font.DrawTextCentered(
             valueText,
-            new Vector2(rect.X + rect.Width - padX, rect.Y + 6f),
-            14,
-            UiTheme.WithAlpha(theme.PrimaryAccent, safeAlpha),
+            new Vector2(pillRect.X + pillRect.Width * 0.5f, pillRect.Y + pillRect.Height * 0.5f),
+            13,
+            UiTheme.WithAlpha(dragging ? Color.White : theme.PrimaryAccent, safeAlpha),
             bold: true);
 
         // Track background
         Rectangle trackRect = new(trackX, trackY, trackW, trackH);
-        Color trackBg = UiTheme.LerpColor(theme.BackgroundBase, theme.PanelBorder, theme.IsLightMode ? 0.30f : 0.48f);
+        Color trackBg = UiTheme.LerpColor(theme.BackgroundBase, theme.PanelBorder, theme.IsLightMode ? 0.30f : 0.42f);
         Raylib.DrawRectangleRounded(trackRect, 0.5f, 6, UiTheme.WithAlpha(trackBg, safeAlpha));
 
         // Active fill bar
@@ -456,23 +461,233 @@ public static class UiPrimitives
                 UiTheme.WithAlpha(fillCol, safeAlpha));
         }
 
-        // Thumb knob
+        // Modern osu!lazer pill/ring thumb knob
         float thumbX = trackX + fillW;
         float thumbY = trackY + trackH * 0.5f;
-        float thumbR = (hovered || dragging) ? 8.5f : 7f;
+        float thumbR = dragging ? 9.5f : (hovered ? 8.5f : 7.2f);
 
         if ((hovered || dragging) && !theme.IsLightMode)
-            Raylib.DrawCircleV(new Vector2(thumbX, thumbY), thumbR + 4.5f, UiTheme.WithAlpha(theme.PrimaryAccent, 0.28f * safeAlpha));
+            Raylib.DrawCircleV(new Vector2(thumbX, thumbY), thumbR + 5.5f, UiTheme.WithAlpha(theme.PrimaryAccent, (dragging ? 0.34f : 0.22f) * safeAlpha));
 
-        Color thumbOuter = theme.PrimaryAccent;
-        Color thumbInner = theme.IsLightMode ? Color.White : Color.White;
-        if (theme.Id == VisualThemeId.MonochromeDark)
-            thumbInner = new Color(18, 20, 26, 255);
+        Color thumbOuter = dragging ? Color.White : theme.PrimaryAccent;
+        Color thumbInner = theme.Id == VisualThemeId.MonochromeDark
+            ? new Color(18, 20, 26, 255)
+            : (dragging ? theme.PrimaryAccent : Color.White);
 
         Raylib.DrawCircleV(new Vector2(thumbX, thumbY), thumbR, UiTheme.WithAlpha(thumbOuter, safeAlpha));
         Raylib.DrawCircleV(new Vector2(thumbX, thumbY), thumbR * 0.52f, UiTheme.WithAlpha(thumbInner, safeAlpha));
 
         return current;
+    }
+
+    /// <summary>
+    /// Draws a filled slanted parallelogram (osu!lazer signature sheared card/button silhouette).
+    /// Positive <paramref name="skewPx"/> leans the top edge to the right relative to the bottom edge.
+    /// Uses visual CCW winding for Raylib +Y-down screen coordinates.
+    /// </summary>
+    public static void DrawParallelogram(Rectangle rect, float skewPx, Color fill)
+    {
+        if (rect.Width <= 1f || rect.Height <= 1f || fill.A == 0)
+            return;
+
+        float safeSkew = Math.Clamp(skewPx, -rect.Width * 0.42f, rect.Width * 0.42f);
+        Vector2 v0, v1, v2, v3;
+        if (safeSkew >= 0f)
+        {
+            v0 = new Vector2(rect.X + safeSkew, rect.Y);
+            v1 = new Vector2(rect.X, rect.Y + rect.Height);
+            v2 = new Vector2(rect.X + rect.Width - safeSkew, rect.Y + rect.Height);
+            v3 = new Vector2(rect.X + rect.Width, rect.Y);
+        }
+        else
+        {
+            float absSkew = -safeSkew;
+            v0 = new Vector2(rect.X, rect.Y);
+            v1 = new Vector2(rect.X + absSkew, rect.Y + rect.Height);
+            v2 = new Vector2(rect.X + rect.Width, rect.Y + rect.Height);
+            v3 = new Vector2(rect.X + rect.Width - absSkew, rect.Y);
+        }
+
+        Raylib.DrawTriangle(v0, v1, v2, fill);
+        Raylib.DrawTriangle(v0, v2, v3, fill);
+    }
+
+    /// <summary>
+    /// Draws crisp anti-aliased perimeter lines around a slanted parallelogram.
+    /// </summary>
+    public static void DrawParallelogramLines(Rectangle rect, float skewPx, float thickness, Color border)
+    {
+        if (rect.Width <= 1f || rect.Height <= 1f || border.A == 0 || thickness <= 0f)
+            return;
+
+        float safeSkew = Math.Clamp(skewPx, -rect.Width * 0.42f, rect.Width * 0.42f);
+        Vector2 v0, v1, v2, v3;
+        if (safeSkew >= 0f)
+        {
+            v0 = new Vector2(rect.X + safeSkew, rect.Y);
+            v1 = new Vector2(rect.X, rect.Y + rect.Height);
+            v2 = new Vector2(rect.X + rect.Width - safeSkew, rect.Y + rect.Height);
+            v3 = new Vector2(rect.X + rect.Width, rect.Y);
+        }
+        else
+        {
+            float absSkew = -safeSkew;
+            v0 = new Vector2(rect.X, rect.Y);
+            v1 = new Vector2(rect.X + absSkew, rect.Y + rect.Height);
+            v2 = new Vector2(rect.X + rect.Width, rect.Y + rect.Height);
+            v3 = new Vector2(rect.X + rect.Width - absSkew, rect.Y);
+        }
+
+        Raylib.DrawLineEx(v0, v1, thickness, border);
+        Raylib.DrawLineEx(v1, v2, thickness, border);
+        Raylib.DrawLineEx(v2, v3, thickness, border);
+        Raylib.DrawLineEx(v3, v0, thickness, border);
+    }
+
+    /// <summary>
+    /// Exact point-in-parallelogram hit test matching <see cref="DrawParallelogram"/>.
+    /// </summary>
+    public static bool CheckPointInParallelogram(Vector2 point, Rectangle rect, float skewPx)
+    {
+        if (point.Y < rect.Y || point.Y > rect.Y + rect.Height || rect.Height <= 0.5f || rect.Width <= 0.5f)
+            return false;
+
+        float safeSkew = Math.Clamp(skewPx, -rect.Width * 0.42f, rect.Width * 0.42f);
+        float tY = (point.Y - rect.Y) / rect.Height; // 0 at top, 1 at bottom
+
+        float leftX, rightX;
+        if (safeSkew >= 0f)
+        {
+            leftX = rect.X + safeSkew * (1f - tY);
+            rightX = rect.X + rect.Width - safeSkew * tY;
+        }
+        else
+        {
+            float absSkew = -safeSkew;
+            leftX = rect.X + absSkew * tY;
+            rightX = rect.X + rect.Width - absSkew * (1f - tY);
+        }
+
+        return point.X >= leftX && point.X <= rightX;
+    }
+
+    /// <summary>
+    /// Draws an osu!lazer sheared parallelogram button with smooth hover expansion,
+    /// luminous left accent stripe, and subtle top specular highlight.
+    /// </summary>
+    public static bool DrawSlantedButton(
+        Rectangle rect,
+        string label,
+        string? subtitle,
+        FontManager font,
+        UiTheme theme,
+        float skewPx = 14f,
+        float hoverExpand01 = 0f,
+        bool isPrimary = false,
+        bool isSelected = false,
+        Color? accentOverride = null,
+        AudioEngine? audio = null,
+        int fontSize = 19,
+        float alpha = 1f,
+        bool enabled = true,
+        bool interactable = true)
+    {
+        ArgumentNullException.ThrowIfNull(font);
+        ArgumentNullException.ThrowIfNull(theme);
+
+        float safeAlpha = Math.Clamp(alpha, 0f, 1f);
+        if (safeAlpha <= 0.002f || rect.Width <= 1f || rect.Height <= 1f)
+            return false;
+
+        Vector2 mouse = Raylib.GetMousePosition();
+        bool hovered = enabled && interactable && CheckPointInParallelogram(mouse, rect, skewPx);
+        bool pressed = hovered && Raylib.IsMouseButtonDown(MouseButton.Left);
+        bool clicked = hovered && Raylib.IsMouseButtonPressed(MouseButton.Left);
+
+        if (clicked)
+            audio?.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
+
+        float expand = Math.Clamp(hoverExpand01, 0f, 1f);
+        if (expand <= 0.001f && hovered)
+            expand = 0.65f;
+
+        float extraW = expand * 16f;
+        float extraH = expand * 4f;
+        float pressInset = pressed ? 2f : 0f;
+        Rectangle drawRect = new(
+            rect.X - extraW * 0.5f + pressInset,
+            rect.Y - extraH * 0.5f + pressInset,
+            MathF.Max(10f, rect.Width + extraW - pressInset * 2f),
+            MathF.Max(10f, rect.Height + extraH - pressInset * 2f));
+
+        Color accent = accentOverride ?? theme.PrimaryAccent;
+        float renderAlpha = enabled ? safeAlpha : safeAlpha * 0.45f;
+        bool active = hovered || isSelected || expand > 0.25f;
+
+        // Ambient drop shadow
+        DrawParallelogram(
+            new Rectangle(drawRect.X + 2f, drawRect.Y + 6f, drawRect.Width, drawRect.Height),
+            skewPx,
+            new Color((byte)0, (byte)0, (byte)0, (byte)((theme.IsLightMode ? 28 : 120) * renderAlpha)));
+
+        // Outer neon halo when active or primary
+        if ((active || isPrimary) && !theme.IsLightMode && enabled)
+        {
+            DrawParallelogram(
+                new Rectangle(drawRect.X - 3f, drawRect.Y - 2f, drawRect.Width + 6f, drawRect.Height + 4f),
+                skewPx,
+                UiTheme.WithAlpha(accent, (isPrimary ? 0.22f : 0.16f + 0.14f * expand) * renderAlpha));
+        }
+
+        // Fill body
+        Color fill;
+        Color textCol;
+        if (isPrimary)
+        {
+            Color vivid = UiTheme.LerpColor(accent, theme.SecondaryAccent, 0.14f + 0.18f * expand);
+            fill = UiTheme.LerpColor(theme.PanelFill, vivid, 0.80f + 0.16f * expand);
+            textCol = theme.Id == VisualThemeId.MonochromeDark ? new Color(12, 12, 16, 255) : Color.White;
+        }
+        else
+        {
+            float mix = active ? (theme.IsLightMode ? 0.14f : 0.22f + 0.16f * expand) : 0.06f;
+            fill = UiTheme.LerpColor(theme.PanelFill, accent, mix);
+            textCol = theme.TextPrimary;
+        }
+
+        DrawParallelogram(drawRect, skewPx, UiTheme.WithAlpha(fill, renderAlpha));
+
+        // Left slanted vibrant accent bar
+        float stripeW = MathF.Min(10f + expand * 4f, drawRect.Width * 0.18f);
+        Rectangle stripeRect = new(drawRect.X, drawRect.Y, stripeW + MathF.Abs(skewPx), drawRect.Height);
+        DrawParallelogram(
+            new Rectangle(drawRect.X, drawRect.Y, MathF.Min(drawRect.Width, stripeW + MathF.Abs(skewPx)), drawRect.Height),
+            skewPx,
+            UiTheme.WithAlpha(isPrimary ? Color.White : accent, (isPrimary ? 0.35f : 0.92f) * renderAlpha));
+        _ = stripeRect;
+
+        // Crisp sheared border
+        Color borderCol = active ? (isPrimary ? Color.White : accent) : UiTheme.WithAlpha(accent, 0.55f);
+        DrawParallelogramLines(drawRect, skewPx, active ? 2.0f : 1.25f, UiTheme.WithAlpha(borderCol, renderAlpha));
+
+        // Centered label + optional subtitle
+        Vector2 center = new(drawRect.X + drawRect.Width * 0.5f + 4f, drawRect.Y + drawRect.Height * 0.5f);
+        float textMaxW = MathF.Max(40f, drawRect.Width - MathF.Abs(skewPx) * 2f - 26f);
+        string safeLabel = font.TruncateWithEllipsis(label, fontSize, textMaxW, bold: true);
+
+        if (!string.IsNullOrWhiteSpace(subtitle))
+        {
+            font.DrawTextCentered(safeLabel, new Vector2(center.X, center.Y - 8f), fontSize, UiTheme.WithAlpha(textCol, renderAlpha), bold: true);
+            string safeSub = font.TruncateWithEllipsis(subtitle, 12, textMaxW);
+            Color subCol = isPrimary ? UiTheme.WithAlpha(Color.White, 0.85f * renderAlpha) : UiTheme.WithAlpha(theme.TextMuted, renderAlpha);
+            font.DrawTextCentered(safeSub, new Vector2(center.X, center.Y + 12f), 12, subCol);
+        }
+        else
+        {
+            font.DrawTextCentered(safeLabel, center, fontSize, UiTheme.WithAlpha(textCol, renderAlpha), bold: true);
+        }
+
+        return clicked;
     }
 
     public static float? DrawWaveformWidget(

@@ -491,4 +491,38 @@ public class LibraryAndSettingsTests
                 Directory.Delete(tempRoot, recursive: true);
         }
     }
+
+    [Fact]
+    public void UserSettings_ParallaxAndApproachRateOverride_ClampAndPersistViaJson()
+    {
+        var s = new UserSettings();
+        Assert.Equal(1.0f, s.ParallaxIntensity, 3);
+        Assert.Equal(0.0f, s.ApproachRateOverride, 3);
+        Assert.Equal(8.2f, s.ResolveEffectiveAr(8.2f), 3);
+
+        // Clamp out-of-range values safely
+        s.ParallaxIntensity = 5.0f;
+        Assert.Equal(2.0f, s.ParallaxIntensity, 3);
+        s.ParallaxIntensity = -2.0f;
+        Assert.Equal(0.0f, s.ParallaxIntensity, 3);
+        s.ParallaxIntensity = 1.45f;
+
+        s.ApproachRateOverride = 12.5f;
+        Assert.Equal(10.0f, s.ApproachRateOverride, 3);
+        s.ApproachRateOverride = 2.0f;
+        Assert.Equal(4.0f, s.ApproachRateOverride, 3);
+        s.ApproachRateOverride = 9.2f;
+        Assert.Equal(9.2f, s.ResolveEffectiveAr(6.0f), 3);
+
+        string json = s.ToJson();
+        UserSettings parsed = UserSettings.FromJson(json);
+        Assert.Equal(1.45f, parsed.ParallaxIntensity, 3);
+        Assert.Equal(9.2f, parsed.ApproachRateOverride, 3);
+        Assert.Equal(9.2f, parsed.ResolveEffectiveAr(5.5f), 3);
+
+        // 0.0 resets back to Auto (native beatmap AR)
+        parsed.ApproachRateOverride = 0.0f;
+        Assert.Equal(0.0f, parsed.ApproachRateOverride, 3);
+        Assert.Equal(5.5f, parsed.ResolveEffectiveAr(5.5f), 3);
+    }
 }

@@ -6,6 +6,7 @@ using OsuDaShopee.Core.Math;
 using OsuDaShopee.Core.Settings;
 using OsuDaShopee.Game.Platform;
 using OsuDaShopee.Game.Rendering;
+using OsuDaShopee.Game.UI;
 using Raylib_cs;
 
 namespace OsuDaShopee.Game.Screens;
@@ -65,12 +66,17 @@ public sealed class GameplayScreen : IGameScreen
     private readonly Particle[] _particles = new Particle[ParticlePoolSize];
     private readonly JudgmentPopup[] _popups = new JudgmentPopup[PopupPoolSize];
     private readonly ErrorTick[] _errorTicks = new ErrorTick[ErrorTickPoolSize];
+    private readonly FlyingMissXPool _flyingMisses = new();
     private readonly float[] _spectrumBars = new float[32];
 
     private readonly float _circleRadius;
     private readonly double _playbackRate;
-    private readonly double _preemptMs;
-    private readonly double _fadeInMs;
+    private readonly bool _autoplayEnabled;
+    private readonly AutoplayController? _autoplay;
+    private Vector2 _autoplayCursorScreenPos;
+    private double _preemptMs;
+    private double _fadeInMs;
+    private float _appliedArOverride = -1f;
     private readonly double _w300;
     private readonly double _w100;
     private readonly double _w50;
@@ -171,20 +177,10 @@ public sealed class GameplayScreen : IGameScreen
         Array.Fill(_sliderFollowScales, 1.0f);
 
         _playbackRate = double.IsFinite(settings.PlaybackSpeed) ? Math.Clamp(settings.PlaybackSpeed, 0.50, 4.00) : 1.0;
+        _autoplayEnabled = settings.AutoplayEnabled;
+        _autoplay = _autoplayEnabled ? new AutoplayController(context.Beatmap) : null;
         _circleRadius = DifficultyMetrics.CircleRadiusOsuPx(context.Beatmap.Cs);
-        double basePreempt = DifficultyMetrics.PreemptMs(context.Beatmap.Ar);
-        double baseFadeIn = DifficultyMetrics.FadeInMs(context.Beatmap.Ar);
-        if (_playbackRate > 1.50)
-        {
-            // Keep approach circles readable even at extreme 2x–4x speeds (~260ms real-time floor)
-            _preemptMs = Math.Max(basePreempt, 260.0 * _playbackRate);
-            _fadeInMs = _preemptMs * (baseFadeIn / Math.Max(1.0, basePreempt));
-        }
-        else
-        {
-            _preemptMs = basePreempt;
-            _fadeInMs = baseFadeIn;
-        }
+        SyncApproachRate();
         (double bw300, double bw100, double bw50, _) = DifficultyMetrics.HitWindowsMs(context.Beatmap.Od);
         _w300 = _playbackRate > 1.50 ? Math.Max(bw300, 22.0 * _playbackRate) : bw300;
         _w100 = _playbackRate > 1.50 ? Math.Max(bw100, 56.0 * _playbackRate) : bw100;
@@ -224,7 +220,8 @@ public sealed class GameplayScreen : IGameScreen
 
     public void Update(double dtSec)
     {
-        double safeDtSec = double.IsFinite(dtSec) && dtSec > 0.0 ? Math.Min(dtSec, 0.05) : 0.0;
+        double rawDtSec = double.IsFinite(dtSec) && dtSec > 0.0 ? Math.Min(dtSec, 0.5) : 0.0;
+        double safeDtSec = Math.Min(rawDtSec, 0.05);
         _bgTimeSec += safeDtSec;
 
         int screenW = Math.Max(1, Raylib.GetScreenWidth());
@@ -232,6 +229,7 @@ public sealed class GameplayScreen : IGameScreen
         EnsureViewportAndThemeSynced(screenW, screenH);
 
         _audio.ApplySettings(_settings);
+        SyncApproachRate();
 
         if (_isFailed)
         {
@@ -276,16 +274,34 @@ public sealed class GameplayScreen : IGameScreen
             return;
         }
 
-        _audio.UpdateClock(safeDtSec * 1000.0);
+        // Pass unclamped real frame delta to SyncClock so FPS drops/spikes never desync the audio clock!
+        _audio.UpdateClock(rawDtSec * 1000.0);
         double currentTimeMs = _audio.Clock.CurrentTimeMs;
 
-        GameplayInputState input = _input.SampleGameplayInput(_settings, _playfield, screenW, screenH);
-        _cursorTrail.Push(_input.VirtualCursorScreenPos, _bgTimeSec);
+        GameplayInputState input;
+        if (_autoplayEnabled && _autoplay is not null)
+        {
+            input = _autoplay.Sample(currentTimeMs, _session.ObjectStates);
+            _autoplayCursorScreenPos = _playfield.PlayfieldToScreen(input.CursorPlayfieldPos);
+            _input.SampleFromRawState(
+                input.CursorPlayfieldPos,
+                _autoplay.LastKey1Down,
+                _autoplay.LastKey2Down,
+                false,
+                false,
+                true);
+            _cursorTrail.Push(_autoplayCursorScreenPos, _bgTimeSec);
+        }
+        else
+        {
+            input = _input.SampleGameplayInput(_settings, _playfield, screenW, screenH);
+            _cursorTrail.Push(_input.VirtualCursorScreenPos, _bgTimeSec);
+        }
 
         if (!_session.IsFinished)
         {
             _session.Update(currentTimeMs, input, _hitEvents);
-            ProcessHitEventsAndStates(safeDtSec, _themes.Current);
+            ProcessHitEventsAndStates(safeDtSec, currentTimeMs, input, _themes.Current);
 
             if (_session.IsFailed)
             {
@@ -355,9 +371,10 @@ public sealed class GameplayScreen : IGameScreen
                 RenderSlider(i, slider, state, tMs, fadeAlpha, theme);
         }
 
-        // 3. Feedback particles & judgment popups
+        // 3. Feedback particles, judgment popups & flying red "X" miss indicators
         RenderParticles(theme);
         RenderJudgmentPopups(theme);
+        _flyingMisses.Render(theme.IsLightMode);
 
         // 4. Edge-pinned modern HUD (no playfield borders!)
         RenderHud(tMs, theme, screenW, screenH);
@@ -369,12 +386,15 @@ public sealed class GameplayScreen : IGameScreen
         // 6. Custom gameplay cursor (when not paused/failed) or modal overlays
         if (!_isPaused && !_isFailed)
         {
-            bool anyDown = _input.GetChannel((InputChannelId)0).IsDown
-                || _input.GetChannel((InputChannelId)1).IsDown
-                || _input.GetChannel((InputChannelId)2).IsDown
-                || _input.GetChannel((InputChannelId)3).IsDown;
+            bool anyDown = _autoplayEnabled
+                ? (_autoplay?.LastKey1Down == true || _autoplay?.LastKey2Down == true)
+                : (_input.GetChannel((InputChannelId)0).IsDown
+                    || _input.GetChannel((InputChannelId)1).IsDown
+                    || _input.GetChannel((InputChannelId)2).IsDown
+                    || _input.GetChannel((InputChannelId)3).IsDown);
+            Vector2 cursorPos = _autoplayEnabled ? _autoplayCursorScreenPos : _input.VirtualCursorScreenPos;
             _cursorTrail.Draw(
-                _input.VirtualCursorScreenPos,
+                cursorPos,
                 _bgTimeSec,
                 _settings.CursorSize,
                 _settings.CursorTrailEnabled,
@@ -433,11 +453,15 @@ public sealed class GameplayScreen : IGameScreen
         Array.Fill(_cachedKeyCounts, -1);
 
         _cursorTrail.Reset();
+        _flyingMisses.Clear();
+        _autoplay?.Reset();
+        _autoplayCursorScreenPos = _playfield.PlayfieldToScreen(new Vector2(256f, 192f));
         _input.Reset();
         Vector2 startPos = _input.IsInGameplayMode ? _input.VirtualCursorScreenPos : Raylib.GetMousePosition();
         _input.EnterGameplay(_settings, startPos);
 
         _audio.ApplySettings(_settings);
+        SyncApproachRate();
         _audio.StartGameplayTrack(_context.StereoPcm, _context.SampleRate, LeadInStartMs);
     }
 
@@ -490,7 +514,8 @@ public sealed class GameplayScreen : IGameScreen
         _input.ExitGameplay();
 
         PlayScoreRecord record = _session.BuildScoreRecord();
-        _context.OnCompleted?.Invoke(record);
+        if (!_autoplayEnabled)
+            _context.OnCompleted?.Invoke(record);
 
         var results = new ResultsScreen(
             record,
@@ -510,14 +535,30 @@ public sealed class GameplayScreen : IGameScreen
         _screens.TransitionTo(results);
     }
 
-    private void ProcessHitEventsAndStates(double safeDtSec, UiTheme theme)
+    private void ProcessHitEventsAndStates(double safeDtSec, double currentTimeMs, GameplayInputState input, UiTheme theme)
     {
         bool anySliderTracking = false;
+        bool hasActiveNonSpinnerObject = false;
+        bool hasActiveSpinner = false;
         _newlyCompletedCount = 0;
 
         for (int i = 0; i < _sortedObjects.Length; i++)
         {
             ObjectRuntimeState state = _session.ObjectStates[i];
+            if (!state.IsCompleted)
+            {
+                HitObject activeObj = _sortedObjects[i];
+                if (activeObj is Spinner sp)
+                {
+                    if (currentTimeMs >= sp.StartTimeMs && currentTimeMs <= sp.EndTimeMs)
+                        hasActiveSpinner = true;
+                }
+                else if (currentTimeMs >= activeObj.StartTimeMs - _preemptMs && currentTimeMs <= activeObj.EndTimeMs + _w50)
+                {
+                    hasActiveNonSpinnerObject = true;
+                }
+            }
+
             if (_sortedObjects[i] is Slider)
             {
                 if (state.SliderTracking && !state.IsCompleted)
@@ -554,12 +595,20 @@ public sealed class GameplayScreen : IGameScreen
             _sliderSlideCooldownSec = 0.0;
         }
 
+        float missScale = Math.Clamp(_playfield.Scale / 2.0f, 0.65f, 1.45f);
+        bool anyHitOrEvent = false;
+
         for (int i = 0; i < _hitEvents.Count; i++)
         {
             HitEvent ev = _hitEvents[i];
+            anyHitOrEvent = true;
 
             if (ev.IsShake)
+            {
+                // Early click outside hit window (hitsound timing error on note) -> subtle flying red "X"
+                _flyingMisses.Spawn(_playfield.PlayfieldToScreen(ev.Position), missScale * 0.80f);
                 continue;
+            }
 
             if (ev.IsSliderTick)
             {
@@ -586,7 +635,8 @@ public sealed class GameplayScreen : IGameScreen
             }
             else if (ev.Judgment == HitJudgment.None && ev.IsComboBreak)
             {
-                // Slider break event (missed head/tick/repeat) — combo break sound handled below
+                // Slider break event (missed head/tick/repeat) -> flying red "X" at break point
+                _flyingMisses.Spawn(_playfield.PlayfieldToScreen(ev.Position), missScale * 0.95f);
             }
             else
             {
@@ -596,28 +646,29 @@ public sealed class GameplayScreen : IGameScreen
                 switch (ev.Judgment)
                 {
                     case HitJudgment.Hit300:
-                        Color c300 = theme.IsLightMode ? theme.PrimaryAccent : new Color(0, 229, 255, 255);
+                        Color c300 = theme.IsLightMode ? theme.PrimaryAccent : new Color(0x66, 0xCC, 0xFF, 255);
                         if (theme.Id == VisualThemeId.MonochromeDark) c300 = Color.White;
                         SpawnParticleBurst(ev.Position, c300, 12);
-                        SpawnJudgmentPopup(ev.Position, "300", c300);
+                        SpawnJudgmentPopup(ev.Position, "300", "GREAT", c300);
                         break;
 
                     case HitJudgment.Hit100:
                         Color c100 = theme.IsLightMode ? theme.SecondaryAccent : new Color(52, 211, 153, 255);
                         if (theme.Id == VisualThemeId.MonochromeDark) c100 = new Color(203, 213, 225, 255);
                         SpawnParticleBurst(ev.Position, c100, 6);
-                        SpawnJudgmentPopup(ev.Position, "100", c100);
+                        SpawnJudgmentPopup(ev.Position, "100", "OK", c100);
                         break;
 
                     case HitJudgment.Hit50:
-                        Color c50 = theme.IsLightMode ? new Color(100, 116, 139, 255) : new Color(250, 204, 21, 255);
+                        Color c50 = theme.IsLightMode ? new Color(180, 120, 10, 255) : new Color(0xFF, 0xCC, 0x22, 255);
                         if (theme.Id == VisualThemeId.MonochromeDark) c50 = new Color(148, 163, 184, 255);
-                        SpawnJudgmentPopup(ev.Position, "50", c50);
+                        SpawnJudgmentPopup(ev.Position, "50", "MEH", c50);
                         break;
 
                     case HitJudgment.Miss:
-                        Color cMiss = theme.IsLightMode ? new Color(185, 28, 28, 255) : new Color(244, 63, 94, 255);
-                        SpawnJudgmentPopup(ev.Position, "MISS", cMiss);
+                        Color cMiss = theme.IsLightMode ? new Color(185, 28, 28, 255) : FlyingMissXPool.VibrantRed;
+                        SpawnJudgmentPopup(ev.Position, "MISS", string.Empty, cMiss);
+                        _flyingMisses.Spawn(_playfield.PlayfieldToScreen(ev.Position), missScale);
                         break;
                 }
             }
@@ -634,6 +685,12 @@ public sealed class GameplayScreen : IGameScreen
                     _comboBurstText = $"{_comboBurstVal}x COMBO!";
                 }
             }
+        }
+
+        // Empty off-beat click during active notes (no hit/tick/shake registered) -> spawn subtle flying "X" at cursor
+        if (input.PressEventsThisFrame > 0 && !anyHitOrEvent && currentTimeMs >= 0.0 && hasActiveNonSpinnerObject && !hasActiveSpinner)
+        {
+            _flyingMisses.Spawn(_input.VirtualCursorScreenPos, missScale * 0.70f);
         }
 
         if (_session.Combo > _lastObservedCombo)
@@ -725,6 +782,8 @@ public sealed class GameplayScreen : IGameScreen
             if (tick.AgeSec >= ErrorTickLifetimeSec)
                 tick.Active = false;
         }
+
+        _flyingMisses.Update(dt);
 
         _ = currentTimeMs;
     }
@@ -1084,10 +1143,14 @@ public sealed class GameplayScreen : IGameScreen
 
     private void DrawApproachCircle(Vector2 screenPos, double startTimeMs, double tMs, Color color, float fadeAlpha, UiTheme theme)
     {
-        double progress = Math.Clamp((startTimeMs - tMs) / Math.Max(1.0, _preemptMs), 0.0, 1.0);
-        float approachScale = 1f + 2.5f * (float)progress;
-        float ringRadius = _playfield.ScaleLength(_circleRadius) * approachScale;
-        float approachAlpha = Math.Clamp(fadeAlpha * 0.90f, 0f, 0.90f);
+        float approachScale = DifficultyMetrics.ApproachCircleScale(startTimeMs, tMs, _preemptMs);
+        float approachAlpha = DifficultyMetrics.ApproachCircleAlpha(startTimeMs, tMs, _preemptMs, _fadeInMs, _w50);
+        if (approachAlpha <= 0.004f)
+            return;
+
+        // Close cleanly onto the exact outer rim of the inner hit circle at scale == 1.0x (hit time)
+        float innerRadiusPx = _playfield.ScaleLength(_circleRadius);
+        float ringRadius = innerRadiusPx * approachScale;
 
         if (_skin?.ApproachCircle is SkinSprite ac && ac.IsLoaded)
         {
@@ -1096,7 +1159,10 @@ public sealed class GameplayScreen : IGameScreen
             return;
         }
 
-        DrawSdfRing(screenPos, ringRadius, 0.036f, color, approachAlpha, theme);
+        // Keep visual stroke thickness consistent in screen pixels as the ring shrinks from 4.0x to 1.0x
+        float normThickness = Math.Clamp(0.068f / MathF.Max(1.0f, approachScale), 0.016f, 0.068f);
+        DrawSdfRing(screenPos, ringRadius, normThickness, color, approachAlpha, theme);
+        _ = fadeAlpha;
     }
 
     private void DrawSdfRing(Vector2 screenPos, float radius, float thickness, Color color, float alpha, UiTheme theme)
@@ -1192,9 +1258,12 @@ public sealed class GameplayScreen : IGameScreen
                 continue;
 
             float t = Math.Clamp(pop.AgeSec / pop.DurationSec, 0f, 1f);
-            float alpha = t < 0.65f ? 1f : 1f - (t - 0.65f) / 0.35f;
-            float scale = 1.24f - 0.24f * (1f - MathF.Pow(1f - Math.Min(1f, t * 3.5f), 2f));
-            Vector2 pos = pop.ScreenPos + new Vector2(0f, -14f * t);
+            float alpha = t < 0.62f ? 1f : 1f - (t - 0.62f) / 0.38f;
+            float popIn = UiMotion.OutQuint(MathF.Min(1f, t * 4.0f));
+            float scale = pop.Label == "MISS"
+                ? 1.18f - 0.14f * popIn
+                : 0.78f + 0.34f * popIn;
+            Vector2 pos = pop.ScreenPos + new Vector2(0f, pop.Label == "MISS" ? 12f * t : -18f * UiMotion.OutQuint(t));
 
             SkinSprite? judgeSprite = pop.Label switch
             {
@@ -1214,12 +1283,20 @@ public sealed class GameplayScreen : IGameScreen
                 continue;
             }
 
-            int fontSize = Math.Clamp((int)MathF.Round(22f * scale), 14, 34);
+            int fontSize = Math.Clamp((int)MathF.Round(24f * scale), 15, 36);
 
             if (!theme.IsLightMode)
-                _fonts.DrawTextCentered(pop.Label, pos + new Vector2(0f, 1.5f), fontSize, new Color((byte)0, (byte)0, (byte)0, (byte)(140 * alpha)), bold: true);
+                _fonts.DrawTextCentered(pop.Label, pos + new Vector2(0f, 1.5f), fontSize, new Color((byte)0, (byte)0, (byte)0, (byte)(155 * alpha)), bold: true);
 
             _fonts.DrawTextCentered(pop.Label, pos, fontSize, UiTheme.WithAlpha(pop.Color, alpha), bold: true);
+
+            if (!string.IsNullOrEmpty(pop.SubLabel))
+            {
+                Vector2 subPos = pos + new Vector2(0f, fontSize * 0.66f);
+                if (!theme.IsLightMode)
+                    _fonts.DrawTextCentered(pop.SubLabel, subPos + new Vector2(0f, 1f), 11, new Color((byte)0, (byte)0, (byte)0, (byte)(130 * alpha)), bold: true);
+                _fonts.DrawTextCentered(pop.SubLabel, subPos, 11, UiTheme.WithAlpha(pop.Color, alpha * 0.88f), bold: true);
+            }
         }
     }
 
@@ -1337,12 +1414,31 @@ public sealed class GameplayScreen : IGameScreen
         }
         _fonts.DrawTextRight(_cachedTimeStr, new Vector2(screenW - rightMargin, 96f), 13, theme.TextMuted, bold: true);
 
+        float badgeY = 118f;
+        if (_autoplayEnabled)
+        {
+            const string autoText = "AUTOPLAY";
+            Vector2 autoSize = _fonts.MeasureText(autoText, 12, bold: true);
+            float autoPillW = autoSize.X + 20f;
+            Rectangle autoPill = new(screenW - rightMargin - autoPillW, badgeY, autoPillW, 24f);
+            Color autoCol = new(0x66, 0xCC, 0xFF, 255);
+            Raylib.DrawRectangleRounded(autoPill, 0.48f, 6, UiTheme.WithAlpha(autoCol, theme.IsLightMode ? 0.18f : 0.30f));
+            Raylib.DrawRectangleRoundedLinesEx(autoPill, 0.48f, 6, 1.2f, UiTheme.WithAlpha(autoCol, 0.90f));
+            _fonts.DrawTextCentered(
+                autoText,
+                new Vector2(autoPill.X + autoPill.Width * 0.5f, autoPill.Y + autoPill.Height * 0.5f),
+                12,
+                theme.IsLightMode ? theme.TextPrimary : Color.White,
+                bold: true);
+            badgeY += 30f;
+        }
+
         if (Math.Abs(_playbackRate - 1.0) > 0.01)
         {
             string rateText = $"VEL {_playbackRate:F2}x";
             Vector2 rateSize = _fonts.MeasureText(rateText, 12, bold: true);
             float pillW = rateSize.X + 18f;
-            Rectangle pill = new(screenW - rightMargin - pillW, 118f, pillW, 24f);
+            Rectangle pill = new(screenW - rightMargin - pillW, badgeY, pillW, 24f);
             Color rateCol = _playbackRate > 1.0 ? theme.SecondaryAccent : theme.PrimaryAccent;
             Raylib.DrawRectangleRounded(pill, 0.48f, 6, UiTheme.WithAlpha(rateCol, theme.IsLightMode ? 0.16f : 0.28f));
             Raylib.DrawRectangleRoundedLinesEx(pill, 0.48f, 6, 1.15f, UiTheme.WithAlpha(rateCol, 0.85f));
@@ -1570,12 +1666,16 @@ public sealed class GameplayScreen : IGameScreen
         }
     }
 
-    private void SpawnJudgmentPopup(Vector2 osuPos, string label, Color color)
+    private void SpawnJudgmentPopup(Vector2 osuPos, string label, Color color) =>
+        SpawnJudgmentPopup(osuPos, label, string.Empty, color);
+
+    private void SpawnJudgmentPopup(Vector2 osuPos, string label, string subLabel, Color color)
     {
         _popups[_popupCursor] = new JudgmentPopup
         {
             ScreenPos = _playfield.PlayfieldToScreen(osuPos),
             Label = label,
+            SubLabel = subLabel,
             Color = color,
             AgeSec = 0f,
             DurationSec = 0.48f,
@@ -1597,6 +1697,30 @@ public sealed class GameplayScreen : IGameScreen
         };
         _errorTickCursor = (_errorTickCursor + 1) % ErrorTickPoolSize;
         _smoothedErrorMeanMs = _smoothedErrorMeanMs * 0.80f + (float)errorMs * 0.20f;
+    }
+
+    private void SyncApproachRate()
+    {
+        float overrideAr = _settings.ApproachRateOverride;
+        if (MathF.Abs(overrideAr - _appliedArOverride) < 0.001f && _preemptMs > 1.0)
+            return;
+
+        _appliedArOverride = overrideAr;
+        float effectiveAr = _settings.ResolveEffectiveAr(_context.Beatmap.Ar);
+        double basePreempt = DifficultyMetrics.PreemptMs(effectiveAr);
+        double baseFadeIn = DifficultyMetrics.FadeInMs(effectiveAr);
+
+        if (_playbackRate > 1.50)
+        {
+            // Keep approach circles readable even at extreme 2x–4x speeds (~260ms real-time floor)
+            _preemptMs = Math.Max(basePreempt, 260.0 * _playbackRate);
+            _fadeInMs = _preemptMs * (baseFadeIn / Math.Max(1.0, basePreempt));
+        }
+        else
+        {
+            _preemptMs = basePreempt;
+            _fadeInMs = baseFadeIn;
+        }
     }
 
     private static HitObject[] SortObjectsStable(IReadOnlyList<HitObject> objects)
@@ -1646,6 +1770,7 @@ public sealed class GameplayScreen : IGameScreen
     {
         public Vector2 ScreenPos;
         public string Label;
+        public string SubLabel;
         public Color Color;
         public float AgeSec;
         public float DurationSec;

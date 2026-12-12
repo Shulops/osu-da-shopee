@@ -38,7 +38,11 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     private readonly Action _openSettings;
     private readonly OsuSkinManager? _skins;
     private readonly ImportBrowserOverlay? _importBrowser;
+    private readonly Action? _onBackToMenu;
 
+    private readonly ParallaxController _parallax = new();
+    private float _emblemHover01;
+    private float _playHover01;
     private float _animAr = 7.5f;
     private float _animCs = 4.0f;
     private float _animOd = 6.5f;
@@ -86,6 +90,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     private bool _pendingLaunchOnDecode;
     private bool _pendingOpenFileDialog;
     private bool _previewStartedForCurrent;
+    private bool _previewPaused;
     private bool _userRequestedPreview;
 
     private string _searchQuery = string.Empty;
@@ -112,7 +117,8 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         ScreenManager screens,
         Action openSettings,
         OsuSkinManager? skins = null,
-        ImportBrowserOverlay? importBrowser = null)
+        ImportBrowserOverlay? importBrowser = null,
+        Action? onBackToMenu = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(audio);
@@ -139,6 +145,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         _openSettings = openSettings;
         _skins = skins;
         _importBrowser = importBrowser;
+        _onBackToMenu = onBackToMenu;
 
         _demoBundle = DemoBeatmapFactory.Create(_audio.SampleRate);
         _demoEntry = new LibrarySongEntry
@@ -155,18 +162,27 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         ReloadLibrary(selectDefaultIfNeeded: true);
     }
 
+    public int SongCount => _allSongs.Count;
+
+    public void RequestImportBrowserOnNextFrame()
+    {
+        _pendingOpenFileDialog = true;
+    }
+
     public void OnEnter()
     {
         Raylib.EnableCursor();
+        _parallax.Reset();
+        _emblemHover01 = 0f;
+        _playHover01 = 0f;
         _pendingLaunchOnDecode = false;
-        _pendingOpenFileDialog = false;
         _searchFocused = false;
         ReloadLibrary(selectDefaultIfNeeded: false);
 
         if (GetSelectedSong() is { } current)
         {
             EnsureBlurredBackground(current);
-            if (_userRequestedPreview)
+            if (_userRequestedPreview && !_previewPaused)
                 StartPreviewForSong(current);
             else
                 _previewStartedForCurrent = false;
@@ -193,6 +209,10 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         _audio.ApplySettings(_settings);
         _audio.UpdateClock(safeDt * 1000.0);
 
+        int sw = Math.Max(1, Raylib.GetScreenWidth());
+        int sh = Math.Max(1, Raylib.GetScreenHeight());
+        _parallax.Update(Raylib.GetMousePosition(), sw, sh, safeDt);
+
         PollBackgroundJob();
         PollPreviewDecode();
         MaintainPreviewLoop();
@@ -201,11 +221,12 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         float smooth = 1f - MathF.Exp((float)(-safeDt * 16.0));
         _scrollOffset += (_targetScrollOffset - _scrollOffset) * smooth;
 
-        // Smoothly animate beatmap attribute bars (osu!lazer feel)
+        // Smoothly animate beatmap attribute bars (osu!lazer feel) including live AR override!
         if (GetSelectedSong() is { } selSong && ResolveBeatmapForSelectedDifficulty(selSong) is { } selMap)
         {
             float statLerp = 1f - MathF.Exp((float)(-safeDt * 12.0));
-            _animAr += (selMap.Ar - _animAr) * statLerp;
+            float effectiveAr = _settings.ResolveEffectiveAr(selMap.Ar);
+            _animAr += (effectiveAr - _animAr) * statLerp;
             _animCs += (selMap.Cs - _animCs) * statLerp;
             _animOd += (selMap.Od - _animOd) * statLerp;
             _animHp += (selMap.Hp - _animHp) * statLerp;
@@ -249,13 +270,20 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         float bgDim = Math.Clamp(Math.Max(0.42f, _settings.BackgroundDim * 0.72f), 0f, 1f);
 
         Texture2D? bgTex = _hasBlurredBg && _blurTargetsCreated ? _blurTargetB.Texture : null;
-        ScreenUiHelper.DrawFullScreenBackdrop(bgTex, _shaders, theme, (float)_animTimeSec, energy, bgDim, screenW, screenH);
+        if (_screens.HasOverlay)
+            _parallax.Update(Raylib.GetMousePosition(), screenW, screenH, Math.Clamp(Raylib.GetFrameTime(), 0f, 0.05f));
+        float parallaxIntensity = _settings.ParallaxIntensity;
+        float bgOverscan = ParallaxController.ComputeOverscanScale(ParallaxController.DefaultBackgroundShiftPx, parallaxIntensity, screenW, screenH);
+        Vector2 bgParallax = _parallax.GetLayerOffset(ParallaxController.DefaultBackgroundShiftPx, parallaxIntensity, invert: true);
+        Vector2 menuParallax = _parallax.GetLayerOffset(6.5f, parallaxIntensity, invert: false);
+
+        ScreenUiHelper.DrawFullScreenBackdrop(bgTex, _shaders, theme, (float)_animTimeSec, energy, bgDim, screenW, screenH, bgParallax, bgOverscan);
         RenderBackdropSpectrumBars(screenW, screenH, theme);
 
         bool modalBlocking = IsBackgroundJobRunning();
         bool overlayBlocking = _screens.HasOverlay || _screens.IsTransitioning;
 
-        ComputeLayout(screenW, screenH, out MenuLayout layout);
+        ComputeLayout(screenW, screenH, menuParallax, out MenuLayout layout);
 
         RenderTopBar(layout, theme, modalBlocking || overlayBlocking);
         RenderLeftLibrary(layout, theme, modalBlocking || overlayBlocking);
@@ -461,6 +489,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         if (startPreview)
         {
             _userRequestedPreview = true;
+            _previewPaused = false;
             StartPreviewForSong(entry);
         }
         else if (changed)
@@ -468,6 +497,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             CancelPendingPreviewDecode();
             _audio.StopPreview();
             _previewStartedForCurrent = false;
+            _previewPaused = false;
         }
     }
 
@@ -491,8 +521,32 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         return maps.Count > 0 ? maps[0] : null;
     }
 
+    private void ToggleMenuMusicPlayback(LibrarySongEntry entry)
+    {
+        if (_previewStartedForCurrent && !_previewPaused && _audio.Mixer.IsMusicPlaying)
+        {
+            _audio.Mixer.Pause();
+            _audio.Clock.Pause();
+            _previewPaused = true;
+            return;
+        }
+
+        if (_previewStartedForCurrent && _previewPaused)
+        {
+            _audio.Mixer.Play();
+            _audio.Clock.Resume();
+            _previewPaused = false;
+            return;
+        }
+
+        _userRequestedPreview = true;
+        _previewPaused = false;
+        StartPreviewForSong(entry);
+    }
+
     private void StartPreviewForSong(LibrarySongEntry entry)
     {
+        _previewPaused = false;
         if (TryGetSongAudio(entry, out float[] pcm, out int sampleRate))
         {
             CancelPendingPreviewDecode();
@@ -646,7 +700,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
     private void MaintainPreviewLoop()
     {
-        if (!_previewStartedForCurrent || IsBackgroundJobRunning() || _screens.HasOverlay)
+        if (!_previewStartedForCurrent || _previewPaused || IsBackgroundJobRunning() || _screens.HasOverlay)
             return;
 
         LibrarySongEntry? entry = GetSelectedSong();
@@ -1212,6 +1266,16 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 return;
             }
 
+            if (Raylib.IsKeyPressed(KeyboardKey.Space))
+            {
+                if (GetSelectedSong() is { } spSong)
+                {
+                    _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHover);
+                    ToggleMenuMusicPlayback(spSong);
+                }
+                return;
+            }
+
             if (Raylib.IsKeyPressed(KeyboardKey.Enter))
             {
                 _searchFocused = false;
@@ -1220,6 +1284,23 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         }
         else
         {
+            if (Raylib.IsKeyPressed(KeyboardKey.Escape) && _onBackToMenu is not null)
+            {
+                _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHover);
+                _onBackToMenu();
+                return;
+            }
+
+            if (Raylib.IsKeyPressed(KeyboardKey.Space))
+            {
+                if (GetSelectedSong() is { } spSong)
+                {
+                    _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHover);
+                    ToggleMenuMusicPlayback(spSong);
+                }
+                return;
+            }
+
             if (Raylib.IsKeyPressed(KeyboardKey.Enter))
             {
                 _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
@@ -1303,19 +1384,34 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     {
         UiPrimitives.DrawGlassPanel(layout.TopBar, theme, radius: 14f);
 
-        // Brand emblem + title
+        // Interactive osu!lazer brand emblem (hover expand + click returns to MainMenuScreen!)
+        Vector2 mouse = Raylib.GetMousePosition();
         Vector2 emblemCenter = new(layout.TopBar.X + 34f, layout.TopBar.Y + layout.TopBar.Height * 0.5f);
-        Raylib.DrawCircleV(emblemCenter, 17f, UiTheme.WithAlpha(theme.PrimaryAccent, theme.IsLightMode ? 0.14f : 0.22f));
-        Raylib.DrawRing(emblemCenter, 13.5f, 16.5f, 0f, 360f, 32, theme.PrimaryAccent);
-        DrawPlayTriangle(emblemCenter + new Vector2(1.5f, 0f), 6.5f, theme.SecondaryAccent);
+        Rectangle brandHitRect = new(layout.TopBar.X + 8f, layout.TopBar.Y + 6f, 240f, layout.TopBar.Height - 12f);
+        bool emblemHover = !blocked && _onBackToMenu is not null && Raylib.CheckCollisionPointRec(mouse, brandHitRect);
+        float dt = Math.Clamp(Raylib.GetFrameTime(), 0f, 0.05f);
+        _emblemHover01 = UiMotion.Damp(_emblemHover01, emblemHover ? 1f : 0f, 0.055f, dt);
+        float emblemEase = UiMotion.OutQuint(_emblemHover01);
+
+        if (emblemHover && Raylib.IsMouseButtonPressed(MouseButton.Left))
+        {
+            _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
+            _onBackToMenu!();
+            return;
+        }
+
+        float emblemR = 17f + emblemEase * 3.5f + _lastMusicEnergy * 1.4f;
+        Raylib.DrawCircleV(emblemCenter, emblemR, UiTheme.WithAlpha(theme.PrimaryAccent, (theme.IsLightMode ? 0.16f : 0.28f) + emblemEase * 0.35f));
+        Raylib.DrawRing(emblemCenter, emblemR - 3.2f, emblemR, 0f, 360f, 36, emblemEase > 0.2f ? Color.White : theme.PrimaryAccent);
+        DrawPlayTriangle(emblemCenter + new Vector2(1.5f, 0f), 6.5f + emblemEase * 1.1f, emblemEase > 0.2f ? Color.White : theme.SecondaryAccent);
 
         float titleX = layout.TopBar.X + 62f;
-        _fonts.DrawText("OSU DA SHOPEE", new Vector2(titleX, layout.TopBar.Y + 14f), 20, theme.TextPrimary, bold: true);
-        _fonts.DrawText(theme.DisplayName, new Vector2(titleX, layout.TopBar.Y + 38f), 12, theme.PrimaryAccent, bold: true);
+        _fonts.DrawText("OSU DA SHOPEE", new Vector2(titleX, layout.TopBar.Y + 14f), 20, emblemHover ? theme.PrimaryAccent : theme.TextPrimary, bold: true);
+        string subTitle = emblemHover ? "← Voltar ao Menu Principal" : theme.DisplayName;
+        _fonts.DrawText(subTitle, new Vector2(titleX, layout.TopBar.Y + 38f), 12, emblemHover ? theme.SecondaryAccent : theme.PrimaryAccent, bold: true);
 
         // Search Box
         Rectangle searchRect = layout.SearchBox;
-        Vector2 mouse = Raylib.GetMousePosition();
         bool searchHover = !blocked && Raylib.CheckCollisionPointRec(mouse, searchRect);
 
         if (!blocked && Raylib.IsMouseButtonPressed(MouseButton.Left))
@@ -1752,6 +1848,10 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         {
             px += DrawInfoPill(px, pillsY, $"VEL {speed:F2}x", new Color(251, 146, 60, 255), theme) + 8f;
         }
+        if (_settings.AutoplayEnabled)
+        {
+            px += DrawInfoPill(px, pillsY, "AUTOPLAY", new Color(0x66, 0xCC, 0xFF, 255), theme) + 8f;
+        }
         string modeTag = entry.IsBuiltInDemo ? "DEMO" : (entry.Metadata.IsImportedOsu ? "MAPA OSU!" : $"IA DSP v{entry.Metadata.GeneratorVersion}");
         px += DrawInfoPill(px, pillsY, modeTag, theme.EasyColor, theme) + 8f;
         if (entry.IsCurrentGenerationFavorited)
@@ -1772,14 +1872,39 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         double curMs = _previewStartedForCurrent ? Math.Clamp(_audio.Clock.CurrentTimeMs, 0.0, totalMs) : entry.Metadata.PreviewTimeMs;
         float progress01 = (float)Math.Clamp(curMs / totalMs, 0.0, 1.0);
 
-        string waveHeader = _previewStartedForCurrent
-            ? "PREVIEW DE ÁUDIO  •  clique na forma de onda para pular"
-            : "PREVIEW DE ÁUDIO  •  clique na música ou na forma de onda para ouvir";
+        bool musicPlayingNow = _previewStartedForCurrent && !_previewPaused && _audio.Mixer.IsMusicPlaying;
+        string waveHeader = musicPlayingNow
+            ? "PREVIEW DE ÁUDIO  •  clique na forma de onda ou Espaço para pausar"
+            : (_previewPaused
+                ? "PREVIEW PAUSADO  •  clique em Tocar ou pressione Espaço para retomar"
+                : "PREVIEW DE ÁUDIO  •  clique em Tocar ou na forma de onda para ouvir");
         _fonts.DrawText(waveHeader, new Vector2(innerX + 2f, waveY), 12, theme.TextMuted, bold: true);
+
         string clockText = $"{ScreenUiHelper.FormatClockMmSs(curMs)} / {ScreenUiHelper.FormatClockMmSs(totalMs)}";
+        Vector2 clockSize = _fonts.MeasureText(clockText, 13, bold: true);
         _fonts.DrawTextRight(clockText, new Vector2(innerX + innerW - 2f, waveY), 13, theme.PrimaryAccent, bold: true);
 
-        Rectangle waveRect = new(innerX, waveY + 20f, innerW, waveH);
+        // Pause / Play button for menu preview music right next to the waveform clock!
+        float musicBtnW = 94f;
+        float musicBtnH = 22f;
+        Rectangle musicToggleRect = new(innerX + innerW - clockSize.X - musicBtnW - 14f, waveY - 4f, musicBtnW, musicBtnH);
+        string musicBtnLabel = musicPlayingNow ? "|| Pausar" : "> Tocar";
+        if (UiPrimitives.DrawButton(
+                musicToggleRect,
+                musicBtnLabel,
+                _fonts,
+                theme,
+                isPrimary: false,
+                isSelected: musicPlayingNow,
+                accentOverride: musicPlayingNow ? theme.SecondaryAccent : theme.PrimaryAccent,
+                audio: _audio,
+                fontSize: 11,
+                enabled: !blocked) && !blocked)
+        {
+            ToggleMenuMusicPlayback(entry);
+        }
+
+        Rectangle waveRect = new(innerX, waveY + 22f, innerW, waveH);
         float? clickedProgress = UiPrimitives.DrawWaveformWidget(
             waveRect,
             entry.Metadata.WaveformPeaks,
@@ -1790,6 +1915,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         if (!blocked && clickedProgress is { } targetProg)
         {
             _userRequestedPreview = true;
+            _previewPaused = false;
             if (TryGetSongAudio(entry, out float[] pcm, out int rate))
             {
                 double seekMs = targetProg * totalMs;
@@ -1968,7 +2094,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         }
 
         float nextDockX = regenRect.X + regenW + 10f;
-        float dockMaxRight = innerX + innerW - playW - 12f;
+        float dockMaxRight = innerX + innerW - playW - 144f;
 
         if (isProceduralMp3)
         {
@@ -2071,44 +2197,73 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             }
         }
 
-        // Large glowing Hero PLAY CTA button with subtle audio-reactive aura!
-        Rectangle playRect = new(innerX + innerW - playW, actionY, playW, btnH);
-        if (!theme.IsLightMode && activeMap is not null)
-        {
-            float pulse = 1.5f + _lastMusicEnergy * 4.5f;
-            Raylib.DrawRectangleRoundedLinesEx(
-                new Rectangle(playRect.X - pulse, playRect.Y - pulse, playRect.Width + pulse * 2f, playRect.Height + pulse * 2f),
-                UiPrimitives.ComputeRoundness(playRect, 14f),
-                12,
-                3.0f,
-                UiTheme.WithAlpha(theme.PrimaryAccent, 0.22f + _lastMusicEnergy * 0.28f));
-        }
-
-        string playLabel = _pendingLaunchOnDecode ? "CARREGANDO..." : "   JOGAR";
+        // Quick Autoplay toggle right next to the Hero PLAY CTA!
+        float autoW = 122f;
+        Rectangle autoRect = new(innerX + innerW - playW - autoW - 10f, actionY, autoW, btnH);
+        Color autoCyan = new(0x66, 0xCC, 0xFF, 255);
         if (UiPrimitives.DrawButton(
-                playRect,
-                playLabel,
+                autoRect,
+                _settings.AutoplayEnabled ? "AUTO: ON" : "AUTO: OFF",
                 _fonts,
                 theme,
+                isPrimary: false,
+                isSelected: _settings.AutoplayEnabled,
+                accentOverride: autoCyan,
+                audio: _audio,
+                fontSize: 13,
+                enabled: !blocked) && !blocked)
+        {
+            _settings.AutoplayEnabled = !_settings.AutoplayEnabled;
+            try { _store.SaveSettings(_settings); } catch { }
+            ShowToast(
+                _settings.AutoplayEnabled ? "Autoplay ativado! O bot jogará o mapa automaticamente." : "Autoplay desativado.",
+                isError: false);
+        }
+
+        // Large glowing osu!lazer slanted Hero PLAY CTA button with smooth OutQuint hover expansion!
+        Rectangle playRect = new(innerX + innerW - playW, actionY, playW, btnH);
+        bool playHovered = !blocked && activeMap is not null && UiPrimitives.CheckPointInParallelogram(Raylib.GetMousePosition(), playRect, 14f);
+        _playHover01 = UiMotion.Damp(_playHover01, playHovered ? 1f : 0f, 0.055f, Math.Clamp(Raylib.GetFrameTime(), 0f, 0.05f));
+        float playEase = UiMotion.OutQuint(_playHover01);
+
+        Color playAccent = _settings.AutoplayEnabled ? autoCyan : theme.PrimaryAccent;
+        if (!theme.IsLightMode && activeMap is not null)
+        {
+            float pulse = 2.0f + _lastMusicEnergy * 5.0f + playEase * 3.5f;
+            UiPrimitives.DrawParallelogram(
+                new Rectangle(playRect.X - pulse, playRect.Y - pulse * 0.6f, playRect.Width + pulse * 2f, playRect.Height + pulse * 1.2f),
+                14f,
+                UiTheme.WithAlpha(playAccent, 0.18f + _lastMusicEnergy * 0.24f + playEase * 0.12f));
+        }
+
+        string playLabel = _pendingLaunchOnDecode
+            ? "CARREGANDO..."
+            : (_settings.AutoplayEnabled ? "   AUTOPLAY" : "   JOGAR");
+        if (UiPrimitives.DrawSlantedButton(
+                playRect,
+                playLabel,
+                null,
+                _fonts,
+                theme,
+                skewPx: 14f,
+                hoverExpand01: playEase,
                 isPrimary: true,
                 isSelected: false,
+                accentOverride: playAccent,
                 audio: _audio,
-                fontSize: 21,
-                enabled: !blocked && activeMap is not null) && !blocked && activeMap is not null)
+                fontSize: _settings.AutoplayEnabled ? 19 : 21,
+                enabled: !blocked && activeMap is not null,
+                interactable: !blocked && activeMap is not null) && !blocked && activeMap is not null)
         {
             LaunchSelectedGameplay();
         }
 
         if (!_pendingLaunchOnDecode)
         {
-            Color iconCol = theme.Id switch
-            {
-                VisualThemeId.MonochromeDark => new Color(10, 11, 15, 255),
-                VisualThemeId.MonochromeLight => Color.White,
-                VisualThemeId.NeonGlass => new Color(8, 12, 22, 255),
-                _ => Color.White
-            };
-            DrawPlayTriangle(new Vector2(playRect.X + playRect.Width * 0.5f - 46f, playRect.Y + btnH * 0.5f), 8.0f, iconCol);
+            Color iconCol = theme.Id == VisualThemeId.MonochromeDark
+                ? new Color(10, 11, 15, 255)
+                : Color.White;
+            DrawPlayTriangle(new Vector2(playRect.X + playRect.Width * 0.5f - 44f, playRect.Y + btnH * 0.5f), 8.2f, iconCol);
         }
     }
 
@@ -2176,7 +2331,9 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
         // Top sub-row: 4 Animated Stat Bar Cards (AR, CS, OD, HP)
         float cardW = (rect.Width - gap * 3f) / 4f;
-        DrawAnimatedStatBarCard(new Rectangle(rect.X, rect.Y, cardW, topRowH), "AR", "Velocidade", _animAr, 10f, theme.PrimaryAccent, theme);
+        bool arModded = _settings.ApproachRateOverride > 0.05f;
+        Color arAccent = arModded ? new Color(0xFF, 0xCC, 0x22, 255) : theme.PrimaryAccent;
+        DrawAnimatedStatBarCard(new Rectangle(rect.X, rect.Y, cardW, topRowH), arModded ? "AR (MOD)" : "AR", arModded ? "Manual" : "Velocidade", _animAr, 10f, arAccent, theme);
         DrawAnimatedStatBarCard(new Rectangle(rect.X + (cardW + gap), rect.Y, cardW, topRowH), "CS", "Tamanho", _animCs, 10f, theme.SecondaryAccent, theme);
         DrawAnimatedStatBarCard(new Rectangle(rect.X + 2f * (cardW + gap), rect.Y, cardW, topRowH), "OD", "Precisão", _animOd, 10f, theme.EasyColor, theme);
         DrawAnimatedStatBarCard(new Rectangle(rect.X + 3f * (cardW + gap), rect.Y, cardW, topRowH), "HP", "Vida", _animHp, 10f, theme.HardColor, theme);
@@ -3138,12 +3295,14 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         Raylib.DrawRing(center, radius * 0.42f, radius * 0.78f, 0f, 360f, 18, color);
     }
 
-    private static void ComputeLayout(int screenW, int screenH, out MenuLayout layout)
+    private static void ComputeLayout(int screenW, int screenH, Vector2 parallaxOffset, out MenuLayout layout)
     {
         float margin = Math.Clamp(screenW * 0.018f, 16f, 28f);
+        float px = Math.Clamp(parallaxOffset.X, -14f, 14f);
+        float py = Math.Clamp(parallaxOffset.Y, -10f, 10f);
         float topH = 68f;
-        float topY = margin;
-        Rectangle topBar = new(margin, topY, screenW - margin * 2f, topH);
+        float topY = margin + py * 0.55f;
+        Rectangle topBar = new(margin + px * 0.55f, topY, screenW - margin * 2f, topH);
 
         float settingsW = 116f;
         float importW = 192f;
@@ -3165,11 +3324,11 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         Rectangle searchBox = new(searchX, topBar.Y + 14f, searchW, 40f);
 
         float bodyY = topBar.Y + topBar.Height + 16f;
-        float bodyH = MathF.Max(280f, screenH - bodyY - margin);
+        float bodyH = MathF.Max(280f, screenH - margin - bodyY + py * 0.35f);
         float colGap = 18f;
         float leftW = Math.Clamp((screenW - margin * 2f) * 0.355f, 300f, 450f);
-        Rectangle leftPanel = new(margin, bodyY, leftW, bodyH);
-        Rectangle rightPanel = new(margin + leftW + colGap, bodyY, screenW - margin * 2f - leftW - colGap, bodyH);
+        Rectangle leftPanel = new(margin + px, bodyY, leftW, bodyH);
+        Rectangle rightPanel = new(margin + leftW + colGap + px, bodyY, screenW - margin * 2f - leftW - colGap, bodyH);
 
         bool isCompact = screenH < 670 || screenW < 1080;
         layout = new MenuLayout(topBar, searchBox, dropHint, importBtn, settingsBtn, leftPanel, rightPanel, isCompact);

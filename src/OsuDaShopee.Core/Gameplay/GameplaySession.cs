@@ -316,11 +316,12 @@ public sealed class GameplaySession
         if (targetObj is HitCircle circle)
         {
             double absDelta = System.Math.Abs(foundDelta);
-            HitJudgment judgment = absDelta <= _w300
-                ? HitJudgment.Hit300
-                : absDelta <= _w100
-                    ? HitJudgment.Hit100
-                    : HitJudgment.Hit50;
+            HitJudgment judgment = DifficultyMetrics.EvaluateHitJudgment(absDelta, _w300, _w100, _w50);
+            if (judgment == HitJudgment.Miss)
+            {
+                CompleteCircleMiss(targetState, circle, currentTimeMs, outEvents);
+                return;
+            }
 
             IncrementJudgmentCount(judgment);
             bool isComboBurst = IncrementCombo();

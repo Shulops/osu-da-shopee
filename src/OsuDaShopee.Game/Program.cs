@@ -127,6 +127,9 @@ internal static class Program
                     screens.OpenOverlay(importBrowser);
                 });
 
+            bool exitRequested = false;
+            MainMenuScreen? mainMenu = null;
+
             songSelect = new SongSelectScreen(
                 store,
                 audio,
@@ -140,12 +143,34 @@ internal static class Program
                 screens,
                 () => screens.OpenOverlay(settingsOverlay),
                 skins,
-                importBrowser);
+                importBrowser,
+                onBackToMenu: () =>
+                {
+                    if (mainMenu is not null)
+                        screens.TransitionTo(mainMenu);
+                });
 
-            screens.SetScreenImmediate(songSelect);
+            mainMenu = new MainMenuScreen(
+                settings,
+                themes,
+                shaders,
+                fonts,
+                audio,
+                screens,
+                onPlay: () => screens.TransitionTo(songSelect),
+                onImport: () =>
+                {
+                    songSelect.RequestImportBrowserOnNextFrame();
+                    screens.TransitionTo(songSelect);
+                },
+                onOpenSettings: () => screens.OpenOverlay(settingsOverlay),
+                onQuit: () => exitRequested = true,
+                getSongCount: () => songSelect.SongCount);
+
+            screens.SetScreenImmediate(mainMenu);
 
             long prevTicks = Stopwatch.GetTimestamp();
-            while (!Raylib.WindowShouldClose())
+            while (!exitRequested && !Raylib.WindowShouldClose())
             {
                 long nowTicks = Stopwatch.GetTimestamp();
                 double dtSec = (double)(nowTicks - prevTicks) / Stopwatch.Frequency;
@@ -261,6 +286,7 @@ internal static class Program
                 ApplyDisplayMode,
                 skins);
 
+            MainMenuScreen? mainMenu = null;
             songSelect = new SongSelectScreen(
                 store,
                 audio,
@@ -274,7 +300,41 @@ internal static class Program
                 screens,
                 () => screens.OpenOverlay(settingsOverlay),
                 skins,
-                importBrowser);
+                importBrowser,
+                onBackToMenu: () =>
+                {
+                    if (mainMenu is not null)
+                        screens.TransitionTo(mainMenu);
+                });
+
+            mainMenu = new MainMenuScreen(
+                settings,
+                themes,
+                shaders,
+                fonts,
+                audio,
+                screens,
+                onPlay: () => screens.TransitionTo(songSelect),
+                onImport: () => screens.TransitionTo(songSelect),
+                onOpenSettings: () => screens.OpenOverlay(settingsOverlay),
+                onQuit: () => { },
+                getSongCount: () => songSelect.SongCount);
+
+            // Step MainMenuScreen (interactive central emblem + slanted parallelogram buttons + parallax)
+            screens.SetScreenImmediate(mainMenu);
+            for (int f = 0; f < 10; f++)
+            {
+                StepAndRenderFrame(screens, themes, 1.0 / 60.0);
+            }
+            screens.OpenOverlay(settingsOverlay);
+            settingsOverlay.SetSearchQuery("paralaxe");
+            for (int f = 0; f < 8; f++)
+            {
+                StepAndRenderFrame(screens, themes, 1.0 / 60.0);
+            }
+            settingsOverlay.SetSearchQuery(string.Empty);
+            screens.CloseOverlay();
+            Console.WriteLine("Rendered MainMenuScreen + SettingsDrawer search cleanly");
 
             screens.SetScreenImmediate(songSelect);
 

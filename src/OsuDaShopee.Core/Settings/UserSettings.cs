@@ -52,6 +52,8 @@ public sealed class UserSettings
     private float _backgroundDim = 0.75f;
     private float _cursorSize = 1.0f;
     private float _playbackSpeed = 1.0f;
+    private float _parallaxIntensity = 1.0f;
+    private float _approachRateOverride;
 
     public VisualThemeId Theme { get; set; } = VisualThemeId.NeonGlass;
     public bool RawInputEnabled { get; set; } = true;
@@ -110,11 +112,37 @@ public sealed class UserSettings
 
     public bool CursorTrailEnabled { get; set; } = true;
     public bool NoFailEnabled { get; set; }
+    public bool AutoplayEnabled { get; set; }
 
     public float PlaybackSpeed
     {
         get => _playbackSpeed;
         set => _playbackSpeed = ClampFinite(value, 0.50f, 4.00f, 1.00f);
+    }
+
+    /// <summary>
+    /// Cursor-driven parallax intensity multiplier for menu backgrounds and HUD layers (0.0 = off, 1.0 = default, 2.0 = strong).
+    /// </summary>
+    public float ParallaxIntensity
+    {
+        get => _parallaxIntensity;
+        set => _parallaxIntensity = ClampFinite(value, 0.0f, 2.0f, 1.0f);
+    }
+
+    /// <summary>
+    /// Optional Approach Rate (AR) override. 0.0 means Automatic (uses each beatmap's native AR);
+    /// values above 0 are clamped to [4.0, 10.0] and applied live in gameplay and song select.
+    /// </summary>
+    public float ApproachRateOverride
+    {
+        get => _approachRateOverride;
+        set => _approachRateOverride = SanitizeApproachRateOverride(value);
+    }
+
+    public float ResolveEffectiveAr(float beatmapAr)
+    {
+        float safeMapAr = float.IsFinite(beatmapAr) ? System.Math.Clamp(beatmapAr, 0.0f, 10.0f) : 7.5f;
+        return _approachRateOverride > 0.05f ? _approachRateOverride : safeMapAr;
     }
 
     public string ToJson()
@@ -162,6 +190,9 @@ public sealed class UserSettings
         GlobalAudioOffsetMs = _globalAudioOffsetMs;
         BackgroundDim = _backgroundDim;
         CursorSize = _cursorSize;
+        PlaybackSpeed = _playbackSpeed;
+        ParallaxIntensity = _parallaxIntensity;
+        ApproachRateOverride = _approachRateOverride;
 
         if (Key1 <= 0) Key1 = DefaultKey1;
         if (Key2 <= 0) Key2 = DefaultKey2;
@@ -183,5 +214,13 @@ public sealed class UserSettings
             return fallback;
 
         return System.Math.Clamp(value, min, max);
+    }
+
+    private static float SanitizeApproachRateOverride(float value)
+    {
+        if (!float.IsFinite(value) || value <= 0.05f)
+            return 0.0f;
+
+        return System.Math.Clamp(value, 4.0f, 10.0f);
     }
 }

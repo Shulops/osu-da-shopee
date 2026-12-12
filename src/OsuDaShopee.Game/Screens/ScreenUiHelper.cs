@@ -16,11 +16,23 @@ internal static class ScreenUiHelper
         float energy01,
         float dim01,
         int screenW,
-        int screenH)
+        int screenH,
+        Vector2 parallaxOffset = default,
+        float overscanScale = 1.0f)
     {
         int safeW = Math.Max(1, screenW);
         int safeH = Math.Max(1, screenH);
         float safeDim = Math.Clamp(dim01, 0f, 1f);
+        float safeScale = float.IsFinite(overscanScale) ? Math.Clamp(overscanScale, 1.0f, 1.35f) : 1.0f;
+        Vector2 safeOffset = float.IsFinite(parallaxOffset.X) && float.IsFinite(parallaxOffset.Y)
+            ? parallaxOffset
+            : Vector2.Zero;
+
+        float destW = safeW * safeScale;
+        float destH = safeH * safeScale;
+        float destX = (safeW - destW) * 0.5f + safeOffset.X;
+        float destY = (safeH - destH) * 0.5f + safeOffset.Y;
+        Rectangle destRect = new(destX, destY, destW, destH);
 
         bool hasTexture = blurredBg is { } tex
             && tex.Id != 0
@@ -50,7 +62,7 @@ internal static class ScreenUiHelper
             Raylib.DrawTexturePro(
                 validTex,
                 src,
-                new Rectangle(0f, 0f, safeW, safeH),
+                destRect,
                 Vector2.Zero,
                 0f,
                 Color.White);
@@ -59,7 +71,7 @@ internal static class ScreenUiHelper
             {
                 Color veil = theme.IsLightMode
                     ? UiTheme.WithAlpha(theme.BackgroundBase, safeDim * 0.94f)
-                    : new Color((byte)5, (byte)7, (byte)12, (byte)Math.Clamp((int)MathF.Round(safeDim * 245f), 0, 245));
+                    : new Color(theme.BackgroundBase.R, theme.BackgroundBase.G, theme.BackgroundBase.B, (byte)Math.Clamp((int)MathF.Round(safeDim * 242f), 0, 242));
                 Raylib.DrawRectangle(0, 0, safeW, safeH, veil);
             }
             return;
@@ -67,12 +79,12 @@ internal static class ScreenUiHelper
 
         if (Raylib.IsShaderValid(shaders.BackgroundShader))
         {
-            shaders.SetBackgroundUniforms(timeSec, energy01, theme, new Vector2(safeW, safeH));
+            shaders.SetBackgroundUniforms(timeSec, energy01, theme, new Vector2(destW, destH));
             Raylib.BeginShaderMode(shaders.BackgroundShader);
             Raylib.DrawTexturePro(
                 shaders.WhiteTexture,
                 new Rectangle(0f, 0f, 1f, 1f),
-                new Rectangle(0f, 0f, safeW, safeH),
+                destRect,
                 Vector2.Zero,
                 0f,
                 Color.White);
@@ -87,7 +99,7 @@ internal static class ScreenUiHelper
         {
             Color shaderDim = theme.IsLightMode
                 ? UiTheme.WithAlpha(theme.BackgroundBase, safeDim * 0.60f)
-                : new Color((byte)5, (byte)7, (byte)12, (byte)Math.Clamp((int)MathF.Round(safeDim * 210f), 0, 210));
+                : new Color(theme.BackgroundBase.R, theme.BackgroundBase.G, theme.BackgroundBase.B, (byte)Math.Clamp((int)MathF.Round(safeDim * 205f), 0, 205));
             Raylib.DrawRectangle(0, 0, safeW, safeH, shaderDim);
         }
     }

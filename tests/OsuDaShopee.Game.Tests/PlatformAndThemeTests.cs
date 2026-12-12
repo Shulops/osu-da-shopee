@@ -5,6 +5,8 @@ using OsuDaShopee.Core.Gameplay;
 using OsuDaShopee.Core.Settings;
 using OsuDaShopee.Game.Platform;
 using OsuDaShopee.Game.Rendering;
+using OsuDaShopee.Game.Screens;
+using OsuDaShopee.Game.UI;
 using Raylib_cs;
 
 namespace OsuDaShopee.Game.Tests;
@@ -259,5 +261,92 @@ public class PlatformAndThemeTests
         Assert.True(repressFrame.AnyHoldActive);
         Assert.True(input.GetChannel(InputChannelId.MouseLeft).IsDown);
         Assert.Equal(3, input.GetChannel(InputChannelId.MouseLeft).TotalPresses);
+    }
+
+    [Fact]
+    public void UiMotion_AndParallaxController_EaseSmoothlyAndComputeOverscan()
+    {
+        Assert.Equal(0f, UiMotion.OutQuint(0f), 4);
+        Assert.Equal(1f, UiMotion.OutQuint(1f), 4);
+        Assert.True(UiMotion.OutQuint(0.5f) > 0.95f); // Fast ease-out curve
+
+        // Frame-rate-independent damping: after 1 halfTime, closes exactly 50% of the gap
+        float mid = UiMotion.Damp(0f, 100f, halfTimeSec: 0.1f, dtSec: 0.1f);
+        Assert.Equal(50f, mid, 2);
+
+        var parallax = new ParallaxController();
+        for (int i = 0; i < 60; i++)
+            parallax.Update(new Vector2(1920f, 0f), 1920f, 1080f, 1.0 / 60.0);
+
+        Assert.True(parallax.NormalizedOffset.X > 0.45f);
+        Assert.True(parallax.NormalizedOffset.Y < -0.45f);
+
+        Vector2 bgShift = parallax.GetLayerOffset(30f, 1.0f, invert: true);
+        Assert.True(bgShift.X < -25f);
+        Assert.True(bgShift.Y > 25f);
+
+        // Zero intensity completely disables offset and overscan
+        Assert.Equal(Vector2.Zero, parallax.GetLayerOffset(30f, 0.0f));
+        Assert.Equal(1.0f, ParallaxController.ComputeOverscanScale(30f, 0.0f, 1920f, 1080f), 4);
+        Assert.True(ParallaxController.ComputeOverscanScale(30f, 1.5f, 1920f, 1080f) > 1.05f);
+    }
+
+    [Fact]
+    public void SettingsOverlay_MatchesSearch_IsCaseAndAccentInsensitive()
+    {
+        Assert.True(SettingsOverlay.MatchesSearch("audio", "Offset Global de Áudio", "sincronia"));
+        Assert.True(SettingsOverlay.MatchesSearch("PARALAXE", "Intensidade do Paralaxe", "parallax fundo"));
+        Assert.True(SettingsOverlay.MatchesSearch("approach rate", "Approach Rate (AR)", "ar velocidade"));
+        Assert.True(SettingsOverlay.MatchesSearch("musica 4x", "Velocidade da Música", "speed 4x"));
+        Assert.False(SettingsOverlay.MatchesSearch("inexistente", "Volume Master", "som audio"));
+
+        // Parallelogram hit-test verification
+        var rect = new Rectangle(100f, 100f, 200f, 60f);
+        Assert.True(UiPrimitives.CheckPointInParallelogram(new Vector2(200f, 130f), rect, 16f));
+        Assert.False(UiPrimitives.CheckPointInParallelogram(new Vector2(102f, 102f), rect, 16f)); // clipped top-left corner
+        Assert.True(UiPrimitives.CheckPointInParallelogram(new Vector2(102f, 158f), rect, 16f));  // inside bottom-left corner
+    }
+
+    [Fact]
+    public void FlyingMissXPool_ParabolicGravityArc_PopScale_FadeOutAndRecycling()
+    {
+        var pool = new FlyingMissXPool();
+        Assert.Equal(0, pool.ActiveCount);
+
+        Vector2 spawnPos = new(640f, 360f);
+        pool.Spawn(spawnPos, sizeScale: 1.0f);
+        Assert.Equal(1, pool.ActiveCount);
+
+        var initial = pool.Items[0];
+        Assert.True(initial.Active);
+        Assert.True(initial.Velocity.Y < -100f, "Initial impulse must launch upward");
+        Assert.InRange(initial.DurationSec, FlyingMissXPool.MinDurationSec, FlyingMissXPool.MaxDurationSec);
+        Assert.Equal(1.25f, FlyingMissXPool.EvaluateScale(0f, initial.DurationSec), precision: 3);
+        Assert.Equal(1.00f, FlyingMissXPool.EvaluateScale(initial.DurationSec, initial.DurationSec), precision: 3);
+        Assert.Equal(1.00f, FlyingMissXPool.EvaluateAlpha(0f, initial.DurationSec), precision: 3);
+        Assert.Equal(0.00f, FlyingMissXPool.EvaluateAlpha(initial.DurationSec, initial.DurationSec), precision: 3);
+
+        // Early frames: rises upward (smaller Y in screen space) and rotates
+        pool.Update(0.05f);
+        var rising = pool.Items[0];
+        Assert.True(rising.ScreenPos.Y < spawnPos.Y);
+        Assert.NotEqual(initial.RotationDeg, rising.RotationDeg);
+
+        // Later frames: gravity pulls downward velocity positive (parabolic arc)
+        for (int i = 0; i < 8; i++)
+            pool.Update(0.05f);
+        var falling = pool.Items[0];
+        Assert.True(falling.Active);
+        Assert.True(falling.Velocity.Y > 0f, "Gravity must accelerate the X downward");
+
+        // After full duration, particle expires and is recycled automatically
+        for (int i = 0; i < 10; i++)
+            pool.Update(0.05f);
+        Assert.Equal(0, pool.ActiveCount);
+
+        // Ring buffer caps active count at Capacity without throwing or allocating
+        for (int i = 0; i < FlyingMissXPool.Capacity + 10; i++)
+            pool.Spawn(spawnPos, 1.0f);
+        Assert.Equal(FlyingMissXPool.Capacity, pool.ActiveCount);
     }
 }

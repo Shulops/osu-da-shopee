@@ -31,30 +31,30 @@ public static class ThemeCatalog
 {
     private static readonly ThemeDefinition NeonGlass = new(
         Id: VisualThemeId.NeonGlass,
-        DisplayName: "Neon Glass",
-        BackgroundBase: new RgbaColor(0x07, 0x0A, 0x13),
-        PanelFill: new RgbaColor(12, 16, 29, 214),
-        PanelBorder: new RgbaColor(96, 215, 255, 88),
-        PrimaryAccent: new RgbaColor(0x00, 0xE5, 0xFF),
-        SecondaryAccent: new RgbaColor(0xFF, 0x3D, 0x9A),
-        TextPrimary: new RgbaColor(245, 249, 255),
-        TextMuted: new RgbaColor(156, 174, 204),
+        DisplayName: "osu! Lazer",
+        BackgroundBase: new RgbaColor(0x1C, 0x17, 0x1E),
+        PanelFill: new RgbaColor(0x22, 0x1A, 0x26, 228),
+        PanelBorder: new RgbaColor(0xFF, 0x66, 0xAA, 96),
+        PrimaryAccent: new RgbaColor(0xFF, 0x66, 0xAA),
+        SecondaryAccent: new RgbaColor(0x66, 0xCC, 0xFF),
+        TextPrimary: new RgbaColor(255, 255, 255),
+        TextMuted: new RgbaColor(192, 178, 202),
         ComboColors:
         [
-            new RgbaColor(0x00, 0xE5, 0xFF),
-            new RgbaColor(0xFF, 0x2E, 0x93),
-            new RgbaColor(0x8B, 0x5C, 0xF6),
-            new RgbaColor(0x10, 0xF5, 0xA0)
+            new RgbaColor(0xFF, 0x66, 0xAA),
+            new RgbaColor(0x66, 0xCC, 0xFF),
+            new RgbaColor(0xFF, 0xCC, 0x22),
+            new RgbaColor(0xB8, 0x77, 0xFF)
         ],
         CursorCore: new RgbaColor(255, 255, 255),
-        CursorTrailStart: new RgbaColor(0x00, 0xE5, 0xFF, 220),
-        CursorTrailEnd: new RgbaColor(0xFF, 0x2E, 0x93, 0),
-        EasyColor: new RgbaColor(0x10, 0xF5, 0xA0),
-        NormalColor: new RgbaColor(0x00, 0xE5, 0xFF),
-        HardColor: new RgbaColor(0xFF, 0x2E, 0x93),
+        CursorTrailStart: new RgbaColor(0xFF, 0x66, 0xAA, 225),
+        CursorTrailEnd: new RgbaColor(0x66, 0xCC, 0xFF, 0),
+        EasyColor: new RgbaColor(0x66, 0xCC, 0xFF),
+        NormalColor: new RgbaColor(0xFF, 0xCC, 0x22),
+        HardColor: new RgbaColor(0xFF, 0x66, 0xAA),
         IsGlossyAero: false,
         IsLightMode: false,
-        CircleGlowStrength: 0.75f,
+        CircleGlowStrength: 0.78f,
         BackgroundShaderMode: 0);
 
     private static readonly ThemeDefinition FrutigerAero = new(

@@ -636,4 +636,96 @@ public class GameplayRulesetTests
         parsed.PlaybackSpeed = 0.1f;
         Assert.Equal(0.5f, parsed.PlaybackSpeed, precision: 3);
     }
+
+    [Fact]
+    public void ApproachCircle_ScalesFrom4xTo1x_FadesInOverFadeInMs_AndEvaluatesHitWindows()
+    {
+        double preempt = DifficultyMetrics.PreemptMs(9f); // 600ms
+        double fadeIn = DifficultyMetrics.FadeInMs(9f);   // 400ms
+        const double hitTime = 2000.0;
+
+        // Starts at exactly 4.0x at (hitTime - preempt)
+        Assert.Equal(4.0f, DifficultyMetrics.ApproachCircleScale(hitTime, hitTime - preempt, preempt), precision: 4);
+        // Midpoint is exactly 2.5x
+        Assert.Equal(2.5f, DifficultyMetrics.ApproachCircleScale(hitTime, hitTime - preempt * 0.5, preempt), precision: 4);
+        // Closes to exactly 1.0x at hitTime and clamps to 1.0x afterwards
+        Assert.Equal(1.0f, DifficultyMetrics.ApproachCircleScale(hitTime, hitTime, preempt), precision: 4);
+        Assert.Equal(1.0f, DifficultyMetrics.ApproachCircleScale(hitTime, hitTime + 50.0, preempt), precision: 4);
+
+        // Smooth fade-in: 0 at appear time, rising through fadeIn, full 0.90 at hitTime, fading in late window
+        Assert.Equal(0.0f, DifficultyMetrics.ApproachCircleAlpha(hitTime, hitTime - preempt, preempt, fadeIn, 120.0), precision: 4);
+        float midFade = DifficultyMetrics.ApproachCircleAlpha(hitTime, hitTime - preempt + fadeIn * 0.5, preempt, fadeIn, 120.0);
+        Assert.InRange(midFade, 0.45f, 0.85f);
+        Assert.Equal(DifficultyMetrics.ApproachCircleMaxAlpha, DifficultyMetrics.ApproachCircleAlpha(hitTime, hitTime, preempt, fadeIn, 120.0), precision: 4);
+        float lateFade = DifficultyMetrics.ApproachCircleAlpha(hitTime, hitTime + 60.0, preempt, fadeIn, 120.0);
+        Assert.InRange(lateFade, 0.35f, 0.55f);
+
+        // Exact OD=8 hit windows: 300 <= 32ms, 100 <= 76ms, 50 <= 120ms, > 120ms = Miss
+        var (w300, w100, w50, _) = DifficultyMetrics.HitWindowsMs(8f);
+        Assert.Equal(HitJudgment.Hit300, DifficultyMetrics.EvaluateHitJudgment(0.0, w300, w100, w50));
+        Assert.Equal(HitJudgment.Hit300, DifficultyMetrics.EvaluateHitJudgment(32.0, w300, w100, w50));
+        Assert.Equal(HitJudgment.Hit100, DifficultyMetrics.EvaluateHitJudgment(32.1, w300, w100, w50));
+        Assert.Equal(HitJudgment.Hit100, DifficultyMetrics.EvaluateHitJudgment(76.0, w300, w100, w50));
+        Assert.Equal(HitJudgment.Hit50, DifficultyMetrics.EvaluateHitJudgment(76.1, w300, w100, w50));
+        Assert.Equal(HitJudgment.Hit50, DifficultyMetrics.EvaluateHitJudgment(120.0, w300, w100, w50));
+        Assert.Equal(HitJudgment.Miss, DifficultyMetrics.EvaluateHitJudgment(120.1, w300, w100, w50));
+    }
+
+    [Fact]
+    public void AutoplayController_ClearsCirclesSlidersAndSpinnersWith100PercentSS()
+    {
+        var map = new Beatmap
+        {
+            Id = "autoplay-ss-test",
+            Cs = 4f,
+            Od = 8f,
+            Ar = 9f,
+            Hp = 6f,
+            Objects =
+            [
+                new HitCircle { StartTimeMs = 500, Position = new Vector2(120f, 120f), HitSound = HitSoundFlags.Normal },
+                new HitCircle { StartTimeMs = 800, Position = new Vector2(360f, 240f), HitSound = HitSoundFlags.Clap },
+                new Slider
+                {
+                    StartTimeMs = 1200,
+                    EndTimeMs = 2000,
+                    Position = new Vector2(120f, 200f),
+                    CurveType = SliderCurveType.Linear,
+                    ControlPoints = [new Vector2(120f, 200f), new Vector2(340f, 200f)],
+                    Repeats = 2,
+                    PixelLength = 220.0,
+                    TickTimesMs = [1400.0, 1800.0],
+                    EdgeHitSounds = [HitSoundFlags.Normal, HitSoundFlags.Clap, HitSoundFlags.Whistle],
+                    HitSound = HitSoundFlags.Normal
+                },
+                new Spinner
+                {
+                    StartTimeMs = 2400,
+                    EndTimeMs = 3600,
+                    Position = new Vector2(256f, 192f),
+                    HitSound = HitSoundFlags.Finish
+                }
+            ]
+        };
+
+        var session = new GameplaySession(map, noFail: false, playbackRate: 1.0);
+        var auto = new AutoplayController(map);
+        var events = new List<HitEvent>();
+
+        // Simulate 120Hz gameplay steps from t=0ms to t=3800ms
+        for (double t = 0.0; t <= 3800.0; t += 1000.0 / 120.0)
+        {
+            GameplayInputState autoInput = auto.Sample(t, session.ObjectStates);
+            session.Update(t, autoInput, events);
+        }
+
+        Assert.True(session.IsFinished);
+        Assert.False(session.IsFailed);
+        Assert.Equal(4, session.Count300);
+        Assert.Equal(0, session.Count100);
+        Assert.Equal(0, session.Count50);
+        Assert.Equal(0, session.CountMiss);
+        Assert.Equal(100.0, session.Accuracy, precision: 6);
+        Assert.Equal(Grade.SS, session.BuildScoreRecord().Grade);
+    }
 }
