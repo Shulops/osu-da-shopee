@@ -2,6 +2,7 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
+    <OutputType Condition="'$(PublishSingleFile)' == 'true'">WinExe</OutputType>
     <TargetFramework>net9.0-windows7.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -29,6 +30,9 @@
       <Link>assets\skin\%(RecursiveDir)%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <EmbeddedResource Include="..\..\assets\skin\hitnormal.wav" Condition="Exists('..\..\assets\skin\hitnormal.wav')">
+      <LogicalName>OsuDaShopee.Game.Assets.hitnormal.wav</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
 
 </Project>

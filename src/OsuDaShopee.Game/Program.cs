@@ -82,7 +82,7 @@ internal static class Program
 
         try
         {
-            string skinDir = Path.Combine(AppContext.BaseDirectory, "assets", "skin");
+            string skinDir = EnsureDefaultHitsoundAvailable(Path.Combine(AppContext.BaseDirectory, "assets", "skin"));
             audio = new AudioEngine(skinOverrideDir: skinDir);
             audio.ApplySettings(settings);
 
@@ -223,7 +223,7 @@ internal static class Program
             var store = new LibraryStore(tempRoot);
             UserSettings settings = store.LoadSettings();
 
-            string skinDir = Path.Combine(AppContext.BaseDirectory, "assets", "skin");
+            string skinDir = EnsureDefaultHitsoundAvailable(Path.Combine(AppContext.BaseDirectory, "assets", "skin"));
             audio = new AudioEngine(skinOverrideDir: skinDir);
             audio.ApplySettings(settings);
 
@@ -443,6 +443,46 @@ internal static class Program
             int targetH = mode == DisplayMode.Windowed1080p ? Math.Min(FullHdHeight, Math.Max(MinWindowHeight, monH - 80)) : Math.Min(HdHeight, monH);
             Raylib.SetWindowSize(targetW, targetH);
             Raylib.SetWindowPosition((int)monPos.X + Math.Max(0, (monW - targetW) / 2), (int)monPos.Y + Math.Max(0, (monH - targetH) / 2));
+        }
+    }
+
+    private static string EnsureDefaultHitsoundAvailable(string preferredSkinDir)
+    {
+        try
+        {
+            string preferredFile = Path.Combine(preferredSkinDir, "hitnormal.wav");
+            if (File.Exists(preferredFile))
+                return preferredSkinDir;
+
+            using Stream? res = typeof(Program).Assembly.GetManifestResourceStream("OsuDaShopee.Game.Assets.hitnormal.wav");
+            if (res is null)
+                return preferredSkinDir;
+
+            try
+            {
+                Directory.CreateDirectory(preferredSkinDir);
+                using FileStream fs = File.Create(preferredFile);
+                res.CopyTo(fs);
+                return preferredSkinDir;
+            }
+            catch
+            {
+                // Fallback to user temp dir if executable sits in a read-only folder
+                string tempSkinDir = Path.Combine(Path.GetTempPath(), "OsuDaShopee_Skin");
+                Directory.CreateDirectory(tempSkinDir);
+                string tempFile = Path.Combine(tempSkinDir, "hitnormal.wav");
+                if (!File.Exists(tempFile))
+                {
+                    res.Position = 0;
+                    using FileStream fs = File.Create(tempFile);
+                    res.CopyTo(fs);
+                }
+                return tempSkinDir;
+            }
+        }
+        catch
+        {
+            return preferredSkinDir;
         }
     }
 }
