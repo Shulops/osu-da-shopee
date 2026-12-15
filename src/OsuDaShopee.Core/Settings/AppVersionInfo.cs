@@ -13,7 +13,7 @@ public sealed record UpdateAvailableInfo(
 /// </summary>
 public static class AppVersionInfo
 {
-    public const string CurrentVersion = "1.4.0";
+    public const string CurrentVersion = "1.5.0";
     public const string LatestReleaseApiUrl = "https://api.github.com/repos/Shulops/osu-da-shopee/releases/latest";
     public const string ReleasesPageUrl = "https://github.com/Shulops/osu-da-shopee/releases/latest";
 

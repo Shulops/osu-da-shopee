@@ -216,6 +216,42 @@ public sealed class AudioEngineTests
     }
 
     [Fact]
+    public void AudioTrimmer_AndMediaUrlDownloader_TrimMp3AndValidateUrls()
+    {
+        Assert.True(MediaUrlDownloader.IsSupportedUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        Assert.True(MediaUrlDownloader.IsSupportedUrl("https://x.com/user/status/123456"));
+        Assert.False(MediaUrlDownloader.IsSupportedUrl("not a url"));
+        Assert.False(MediaUrlDownloader.IsSupportedUrl("ftp://example.com/file.mp3"));
+
+        int sampleRate = 44100;
+        int totalFrames = sampleRate * 4; // 4 seconds stereo
+        var pcm = new float[totalFrames * 2];
+        for (int i = 0; i < totalFrames; i++)
+        {
+            float v = 0.4f * MathF.Sin(2f * MathF.PI * 440f * i / sampleRate);
+            pcm[i * 2] = v;
+            pcm[i * 2 + 1] = v;
+        }
+
+        string tempMp3 = Path.Combine(Path.GetTempPath(), $"ods-trim-{Guid.NewGuid():N}.mp3");
+        try
+        {
+            AudioTrimmer.TrimToMp3(pcm, sampleRate, startSec: 1.0, endSec: 2.5, tempMp3, "Trimmed Title", "Trimmed Artist");
+            Assert.True(File.Exists(tempMp3));
+
+            DecodedMp3 decoded = Mp3Decoder.Decode(tempMp3);
+            Assert.InRange(decoded.Metadata.DurationMs, 1300.0, 1750.0);
+            Assert.Equal("Trimmed Title", decoded.Metadata.Title);
+            Assert.Equal("Trimmed Artist", decoded.Metadata.Artist);
+        }
+        finally
+        {
+            if (File.Exists(tempMp3))
+                File.Delete(tempMp3);
+        }
+    }
+
+    [Fact]
     public void SyncClock_LeadInToMusic_PllConvergenceAndMonotonicity()
     {
         var clock = new SyncClock();

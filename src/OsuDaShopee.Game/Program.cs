@@ -495,9 +495,11 @@ internal static class Program
 
         if (mode == DisplayMode.BorderlessFullscreen)
         {
+            // Extending height by +1px prevents Windows/NVIDIA OpenGL from promoting the borderless window
+            // into Exclusive Fullscreen (DirectFlip), keeping it 100% capturable by Zoom, Discord, OBS, and Teams.
             Raylib.SetWindowState(ConfigFlags.UndecoratedWindow);
             Raylib.SetWindowPosition((int)monPos.X, (int)monPos.Y);
-            Raylib.SetWindowSize(monW, monH);
+            Raylib.SetWindowSize(monW, monH + 1);
         }
         else
         {

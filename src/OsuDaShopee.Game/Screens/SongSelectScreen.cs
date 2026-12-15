@@ -39,6 +39,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     private readonly Action _openSettings;
     private readonly OsuSkinManager? _skins;
     private readonly ImportBrowserOverlay? _importBrowser;
+    private readonly UrlImportTrimOverlay _urlImportOverlay;
     private readonly Action? _onBackToMenu;
 
     private readonly ParallaxController _parallax = new();
@@ -100,6 +101,9 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
     private bool _searchFocused;
     private float _scrollOffset;
     private float _targetScrollOffset;
+    private float _rightScrollOffset;
+    private float _rightTargetScrollOffset;
+    private float _lastRightContentHeight;
     private double _animTimeSec;
 
     private string _toastMessage = string.Empty;
@@ -148,6 +152,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         _openSettings = openSettings;
         _skins = skins;
         _importBrowser = importBrowser;
+        _urlImportOverlay = new UrlImportTrimOverlay(themes, fonts, audio, Path.Combine(store.RootDirectory, "DownloadsTemp"));
         _onBackToMenu = onBackToMenu;
 
         _demoBundle = DemoBeatmapFactory.Create(_audio.SampleRate);
@@ -223,6 +228,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
         float smooth = 1f - MathF.Exp((float)(-safeDt * 16.0));
         _scrollOffset += (_targetScrollOffset - _scrollOffset) * smooth;
+        _rightScrollOffset += (_rightTargetScrollOffset - _rightScrollOffset) * smooth;
 
         // Smoothly animate beatmap attribute bars (osu!lazer feel) including live AR override!
         if (GetSelectedSong() is { } selSong && ResolveBeatmapForSelectedDifficulty(selSong) is { } selMap)
@@ -504,7 +510,11 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         _selectedSongId = entry.Metadata.SongId;
         _pendingLaunchOnDecode = false;
         if (changed)
+        {
             _osuDiffScrollOffset = 0f;
+            _rightScrollOffset = 0f;
+            _rightTargetScrollOffset = 0f;
+        }
 
         IReadOnlyList<Beatmap> maps = entry.GetOrderedBeatmaps();
         bool isMultiDiff = entry.Metadata.IsImportedOsu || maps.Count > 3;
@@ -1588,17 +1598,43 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         // Import button — opens instant in-game file browser (zero Alt+Tab!)
         if (UiPrimitives.DrawButton(
                 layout.ImportButton,
-                "+ Importar Arquivos",
+                "+ Importar",
                 _fonts,
                 theme,
                 isPrimary: false,
                 isSelected: false,
                 accentOverride: theme.SecondaryAccent,
                 audio: _audio,
-                fontSize: 15,
+                fontSize: 14,
                 enabled: !blocked) && !blocked)
         {
             _pendingOpenFileDialog = true;
+        }
+
+        // YouTube / Twitter(X) Link Download + Trim button
+        if (UiPrimitives.DrawButton(
+                layout.LinkButton,
+                "+ Link YT / X",
+                _fonts,
+                theme,
+                isPrimary: false,
+                isSelected: false,
+                accentOverride: theme.PrimaryAccent,
+                audio: _audio,
+                fontSize: 14,
+                enabled: !blocked) && !blocked)
+        {
+            _audio.StopPreview();
+            _previewPaused = true;
+            _urlImportOverlay.Configure(
+                _selectedFocusMode,
+                (mp3Path, chosenFocus) =>
+                {
+                    _selectedFocusMode = chosenFocus;
+                    StartImportPipeline(mp3Path);
+                },
+                () => _screens.CloseOverlay());
+            _screens.OpenOverlay(_urlImportOverlay);
         }
 
         // Settings button with vector gear icon
@@ -1873,13 +1909,35 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
 
         Beatmap? activeMap = ResolveBeatmapForSelectedDifficulty(entry);
         PlayScoreRecord? activeBest = activeMap is not null ? entry.GetBestScore(activeMap) : null;
-        float pad = 24f;
+        float pad = layout.IsCompact ? 16f : 24f;
+        float btnH = 56f;
+        float actionY = layout.RightPanel.Y + layout.RightPanel.Height - btnH - pad;
+
+        Rectangle rightViewport = new(
+            layout.RightPanel.X + 4f,
+            layout.RightPanel.Y + 10f,
+            layout.RightPanel.Width - 8f,
+            MathF.Max(80f, actionY - 12f - (layout.RightPanel.Y + 10f)));
+
+        float maxRightScroll = MathF.Max(0f, _lastRightContentHeight - rightViewport.Height);
+        Vector2 mouse = Raylib.GetMousePosition();
+        bool inRightViewport = !blocked && Raylib.CheckCollisionPointRec(mouse, rightViewport);
+
         float innerX = layout.RightPanel.X + pad;
-        float innerW = layout.RightPanel.Width - pad * 2f;
-        float y = layout.RightPanel.Y + pad;
+        float innerW = layout.RightPanel.Width - pad * 2f - (maxRightScroll > 2f ? 10f : 0f);
+        float contentStartY = rightViewport.Y + 10f;
+        float y = contentStartY - _rightScrollOffset;
+
+        Raylib.BeginScissorMode(
+            (int)MathF.Floor(rightViewport.X),
+            (int)MathF.Floor(rightViewport.Y),
+            Math.Max(1, (int)MathF.Ceiling(rightViewport.Width)),
+            Math.Max(1, (int)MathF.Ceiling(rightViewport.Height)));
+
+        bool childBlocked = blocked || !inRightViewport;
 
         // 1. Cinematic Hero Banner Card (Cover Art + Big Title + Metadata Pills + Personal Best Showcase!)
-        float heroH = layout.IsCompact ? 132f : 178f;
+        float heroH = layout.IsCompact ? 148f : 178f;
         Rectangle heroCard = new(innerX, y, innerW, heroH);
         float heroRound = UiPrimitives.ComputeRoundness(heroCard, 16f);
         Color heroBg = theme.IsLightMode
@@ -1895,19 +1953,19 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             UiTheme.WithAlpha(theme.PrimaryAccent, 0f));
         Raylib.DrawRectangleRoundedLinesEx(heroCard, heroRound, 10, 1.15f, UiTheme.WithAlpha(theme.PanelBorder, 0.55f));
 
-        float coverPad = 16f;
+        float coverPad = 14f;
         float coverSize = heroH - coverPad * 2f;
         Rectangle heroCover = new(heroCard.X + coverPad, heroCard.Y + coverPad, coverSize, coverSize);
         DrawCoverThumbnail(heroCover, entry, theme, spinWhenPlaying: _audio.Mixer.IsMusicPlaying);
         Raylib.DrawRectangleRoundedLinesEx(heroCover, UiPrimitives.ComputeRoundness(heroCover, 12f), 10, 1.6f, UiTheme.WithAlpha(theme.PrimaryAccent, 0.72f));
 
-        // Right-side Personal Best Showcase inside Hero Banner
-        float pbW = layout.IsCompact ? 0f : Math.Clamp(innerW * 0.24f, 200f, 260f);
+        // Right-side Personal Best Showcase inside Hero Banner (always visible even in Windowed mode!)
+        float pbW = Math.Clamp(innerW * 0.25f, 185f, 260f);
         Rectangle pbRect = new(heroCard.X + heroCard.Width - coverPad - pbW, heroCard.Y + coverPad, pbW, coverSize);
 
-        float metaX = heroCover.X + coverSize + 20f;
-        float metaRight = pbW > 0f ? pbRect.X - 18f : heroCard.X + heroCard.Width - coverPad;
-        float metaW = MathF.Max(140f, metaRight - metaX);
+        float metaX = heroCover.X + coverSize + 18f;
+        float metaRight = pbRect.X - 16f;
+        float metaW = MathF.Max(120f, metaRight - metaX);
 
         int titleSize = layout.IsCompact ? 24 : 32;
         string safeTitle = _fonts.TruncateWithEllipsis(
@@ -1924,14 +1982,14 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             : $"{entry.Metadata.Artist}  ·  {entry.Metadata.Album}";
         if (string.IsNullOrWhiteSpace(artistAlbum))
             artistAlbum = "Artista Desconhecido";
-        string safeArtist = _fonts.TruncateWithEllipsis(artistAlbum, 17, metaW);
-        _fonts.DrawText(safeArtist, new Vector2(metaX, heroCard.Y + coverPad + (layout.IsCompact ? 38f : 48f)), 17, theme.TextMuted);
+        string safeArtist = _fonts.TruncateWithEllipsis(artistAlbum, layout.IsCompact ? 15 : 17, metaW);
+        _fonts.DrawText(safeArtist, new Vector2(metaX, heroCard.Y + coverPad + (layout.IsCompact ? 36f : 48f)), layout.IsCompact ? 15 : 17, theme.TextMuted);
 
         if (activeMap is not null && !string.IsNullOrWhiteSpace(activeMap.Creator))
         {
             _fonts.DrawText(
                 _fonts.TruncateWithEllipsis($"Mapeado por {activeMap.Creator}", 13, metaW),
-                new Vector2(metaX, heroCard.Y + coverPad + (layout.IsCompact ? 62f : 76f)),
+                new Vector2(metaX, heroCard.Y + coverPad + (layout.IsCompact ? 60f : 76f)),
                 13,
                 UiTheme.WithAlpha(theme.PrimaryAccent, 0.92f),
                 bold: true);
@@ -1949,28 +2007,28 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             double effSr = GetEffectiveStarRating(activeMap, speed);
             px += DrawInfoPill(px, pillsY, $"★ {effSr:F2}", GetStarTierColor(effSr, theme), theme) + 8f;
         }
-        if (isRateModded)
+        if (isRateModded && px + 95f < metaRight)
         {
             px += DrawInfoPill(px, pillsY, $"VEL {speed:F2}x", new Color(251, 146, 60, 255), theme) + 8f;
         }
-        if (_settings.AutoplayEnabled)
+        if (_settings.AutoplayEnabled && px + 95f < metaRight)
         {
             px += DrawInfoPill(px, pillsY, "AUTOPLAY", new Color(0x66, 0xCC, 0xFF, 255), theme) + 8f;
         }
-        else if (_settings.ActiveMods != GameplayMods.None)
+        else if (_settings.ActiveMods != GameplayMods.None && px + 70f < metaRight)
         {
             string modPillText = ModHelper.FormatBadgeString(_settings.ActiveMods, _settings.NoFailEnabled, false, 1.0);
             px += DrawInfoPill(px, pillsY, modPillText, theme.SecondaryAccent, theme) + 8f;
         }
         string modeTag = entry.IsBuiltInDemo ? "DEMO" : (entry.Metadata.IsImportedOsu ? "MAPA OSU!" : $"IA DSP v{entry.Metadata.GeneratorVersion}");
-        px += DrawInfoPill(px, pillsY, modeTag, theme.EasyColor, theme) + 8f;
-        if (entry.IsCurrentGenerationFavorited)
+        if (px + 85f < metaRight)
+            px += DrawInfoPill(px, pillsY, modeTag, theme.EasyColor, theme) + 8f;
+        if (entry.IsCurrentGenerationFavorited && px + 95f < metaRight)
         {
             DrawInfoPill(px, pillsY, "★ FAVORITO", new Color(250, 204, 21, 255), theme);
         }
 
-        if (pbW > 0f)
-            RenderPersonalBestShowcase(pbRect, entry, activeBest, activeMap, theme, blocked);
+        RenderPersonalBestShowcase(pbRect, entry, activeBest, activeMap, theme, childBlocked);
 
         // 2. Interactive Glowing Waveform Scrubber
         float waveY = heroCard.Y + heroCard.Height + (layout.IsCompact ? 14f : 20f);
@@ -2009,7 +2067,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 accentOverride: musicPlayingNow ? theme.SecondaryAccent : theme.PrimaryAccent,
                 audio: _audio,
                 fontSize: 11,
-                enabled: !blocked) && !blocked)
+                enabled: !childBlocked) && !childBlocked)
         {
             ToggleMenuMusicPlayback(entry);
         }
@@ -2021,8 +2079,8 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             progress01,
             _spectrumBars,
             theme,
-            interactable: !blocked);
-        if (!blocked && clickedProgress is { } targetProg)
+            interactable: !childBlocked);
+        if (!childBlocked && clickedProgress is { } targetProg)
         {
             _userRequestedPreview = true;
             _previewPaused = false;
@@ -2072,7 +2130,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                     PlayScoreRecord? bestScore = entry.GetBestScore(map);
                     bool isSelected = i == Math.Clamp(_selectedBeatmapIndex, 0, osuMaps.Count - 1);
 
-                    if (RenderCustomDifficultyCard(cardRect, map, bestScore, isSelected, theme, blocked) && !blocked)
+                    if (RenderCustomDifficultyCard(cardRect, map, bestScore, isSelected, theme, childBlocked) && !childBlocked)
                     {
                         _selectedBeatmapIndex = i;
                         _selectedDifficulty = map.Difficulty;
@@ -2087,8 +2145,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 Rectangle stripViewport = new(innerX, diffY, innerW, diffH);
                 float totalW = osuMaps.Count * cardW + (osuMaps.Count - 1) * diffGap;
                 float maxScroll = MathF.Max(0f, totalW - innerW);
-                Vector2 mouse = Raylib.GetMousePosition();
-                bool inStrip = !blocked && Raylib.CheckCollisionPointRec(mouse, stripViewport);
+                bool inStrip = !childBlocked && Raylib.CheckCollisionPointRec(mouse, stripViewport);
                 if (inStrip)
                 {
                     float wheel = Raylib.GetMouseWheelMove();
@@ -2097,30 +2154,40 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 }
                 _osuDiffScrollOffset = Math.Clamp(_osuDiffScrollOffset, 0f, maxScroll);
 
-                // Pad scissor vertically so rounded card bottom border & drop shadow never clip!
-                Raylib.BeginScissorMode(
-                    (int)MathF.Floor(stripViewport.X - 4f),
-                    (int)MathF.Floor(stripViewport.Y - 6f),
-                    (int)MathF.Ceiling(stripViewport.Width + 8f),
-                    (int)MathF.Ceiling(stripViewport.Height + 16f));
-                for (int i = 0; i < osuMaps.Count; i++)
+                // Intersect horizontal strip scissor with outer rightViewport scissor!
+                int scX = (int)MathF.Max(rightViewport.X, MathF.Floor(stripViewport.X - 4f));
+                int scY = (int)MathF.Max(rightViewport.Y, MathF.Floor(stripViewport.Y - 6f));
+                int scR = (int)MathF.Min(rightViewport.X + rightViewport.Width, MathF.Ceiling(stripViewport.X + stripViewport.Width + 4f));
+                int scB = (int)MathF.Min(rightViewport.Y + rightViewport.Height, MathF.Ceiling(stripViewport.Y + stripViewport.Height + 10f));
+                if (scR > scX && scB > scY)
                 {
-                    Beatmap map = osuMaps[i];
-                    Rectangle cardRect = new(innerX + i * (cardW + diffGap) - _osuDiffScrollOffset, diffY, cardW, diffH);
-                    if (cardRect.X + cardRect.Width < stripViewport.X - 6f || cardRect.X > stripViewport.X + stripViewport.Width + 6f)
-                        continue;
-
-                    PlayScoreRecord? bestScore = entry.GetBestScore(map);
-                    bool isSelected = i == Math.Clamp(_selectedBeatmapIndex, 0, osuMaps.Count - 1);
-                    if (RenderCustomDifficultyCard(cardRect, map, bestScore, isSelected, theme, blocked || !inStrip) && !blocked && inStrip)
+                    Raylib.BeginScissorMode(scX, scY, scR - scX, scB - scY);
+                    for (int i = 0; i < osuMaps.Count; i++)
                     {
-                        _selectedBeatmapIndex = i;
-                        _selectedDifficulty = map.Difficulty;
-                        _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
-                        activeMap = map;
+                        Beatmap map = osuMaps[i];
+                        Rectangle cardRect = new(innerX + i * (cardW + diffGap) - _osuDiffScrollOffset, diffY, cardW, diffH);
+                        if (cardRect.X + cardRect.Width < stripViewport.X - 6f || cardRect.X > stripViewport.X + stripViewport.Width + 6f)
+                            continue;
+
+                        PlayScoreRecord? bestScore = entry.GetBestScore(map);
+                        bool isSelected = i == Math.Clamp(_selectedBeatmapIndex, 0, osuMaps.Count - 1);
+                        if (RenderCustomDifficultyCard(cardRect, map, bestScore, isSelected, theme, childBlocked || !inStrip) && !childBlocked && inStrip)
+                        {
+                            _selectedBeatmapIndex = i;
+                            _selectedDifficulty = map.Difficulty;
+                            _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
+                            activeMap = map;
+                        }
                     }
+                    Raylib.EndScissorMode();
                 }
-                Raylib.EndScissorMode();
+
+                // Restore outer rightViewport scissor
+                Raylib.BeginScissorMode(
+                    (int)MathF.Floor(rightViewport.X),
+                    (int)MathF.Floor(rightViewport.Y),
+                    Math.Max(1, (int)MathF.Ceiling(rightViewport.Width)),
+                    Math.Max(1, (int)MathF.Ceiling(rightViewport.Height)));
 
                 // Horizontal scroll indicator + count hint so extra difficulties are obvious
                 float indY = diffY + diffH + 10f;
@@ -2146,7 +2213,7 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
                 entry.BestScores.TryGetValue(diff, out PlayScoreRecord? bestScore);
                 bool isSelected = diff == _selectedDifficulty;
 
-                if (RenderDifficultyCard(cardRect, diff, diffMap, bestScore, isSelected, theme, blocked) && !blocked && diffMap is not null)
+                if (RenderDifficultyCard(cardRect, diff, diffMap, bestScore, isSelected, theme, childBlocked) && !childBlocked && diffMap is not null)
                 {
                     _selectedDifficulty = diff;
                     _audio.Mixer.TriggerHitsound(SoundEffectId.MenuHit);
@@ -2155,25 +2222,52 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
             }
         }
 
-        // 4. Bottom Action Row Geometry (calculated first so the dynamic stats dashboard cleanly fills the exact middle space!)
-        float btnH = 56f;
-        float actionY = layout.RightPanel.Y + layout.RightPanel.Height - btnH - pad;
-
-        // 5. Dynamic Beatmap Stats & Composition Dashboard (ZERO DEAD VOID!)
+        // 4. Dynamic Beatmap Stats, Mods, Offset, Speed & Focus Markers Dashboard (always full height so nothing hides in Windowed mode!)
         float dashTop = diffY + diffH + diffExtraFooterH + (layout.IsCompact ? 12f : 16f);
-        float dashAvailH = actionY - dashTop - 16f;
-        if (activeMap is not null && dashAvailH >= 72f)
+        float naturalDashH = MathF.Max(268f, (actionY - 16f) - dashTop);
+        if (activeMap is not null)
         {
             RenderBeatmapStatsDashboard(
-                new Rectangle(innerX, dashTop, innerW, dashAvailH),
+                new Rectangle(innerX, dashTop, innerW, naturalDashH),
                 entry,
                 activeMap,
                 entry.Metadata,
                 theme,
-                blocked);
+                childBlocked);
         }
 
-        // 6. Sleek Bottom Action Dock: Regenerate/Update + Favorite/Restore Generation + Active Skin Quick Pill + Hero PLAY Button
+        float totalContentBottom = (activeMap is not null ? dashTop + naturalDashH : diffY + diffH + diffExtraFooterH) + 8f;
+        _lastRightContentHeight = totalContentBottom - y;
+
+        Raylib.EndScissorMode();
+
+        // Vertical scroll handling & sleek scrollbar for Windowed / compact resolutions
+        float updatedMaxScroll = MathF.Max(0f, _lastRightContentHeight - rightViewport.Height);
+        if (inRightViewport && updatedMaxScroll > 2f)
+        {
+            bool hoveringHorizontalStrip = orderedMaps.Count > 3 &&
+                Raylib.CheckCollisionPointRec(mouse, new Rectangle(innerX, diffY, innerW, diffH));
+            if (!hoveringHorizontalStrip)
+            {
+                float wheel = Raylib.GetMouseWheelMove();
+                if (MathF.Abs(wheel) > 0.01f)
+                    _rightTargetScrollOffset = Math.Clamp(_rightTargetScrollOffset - wheel * 56f, 0f, updatedMaxScroll);
+            }
+        }
+        _rightTargetScrollOffset = Math.Clamp(_rightTargetScrollOffset, 0f, updatedMaxScroll);
+        _rightScrollOffset = Math.Clamp(_rightScrollOffset, 0f, updatedMaxScroll);
+
+        if (updatedMaxScroll > 2f)
+        {
+            float trackH = rightViewport.Height - 8f;
+            float thumbH = Math.Clamp((rightViewport.Height / _lastRightContentHeight) * trackH, 32f, trackH);
+            float thumbY = rightViewport.Y + 4f + (_rightScrollOffset / updatedMaxScroll) * (trackH - thumbH);
+            float trackX = layout.RightPanel.X + layout.RightPanel.Width - 10f;
+            Raylib.DrawRectangleRounded(new Rectangle(trackX, rightViewport.Y + 4f, 4f, trackH), 0.5f, 4, UiTheme.WithAlpha(theme.PanelBorder, 0.30f));
+            Raylib.DrawRectangleRounded(new Rectangle(trackX, thumbY, 4f, thumbH), 0.5f, 4, theme.PrimaryAccent);
+        }
+
+        // 5. Sleek Bottom Action Dock (pinned at bottom of RightPanel!)
         bool isProceduralMp3 = !entry.IsBuiltInDemo && !entry.Metadata.IsImportedOsu;
         float regenW = isProceduralMp3
             ? Math.Clamp(innerW * 0.145f, 130f, 176f)
@@ -3566,21 +3660,23 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         float topY = margin + py * 0.55f;
         Rectangle topBar = new(margin + px * 0.55f, topY, screenW - margin * 2f, topH);
 
-        float settingsW = 116f;
-        float importW = 192f;
-        float rightGap = 10f;
+        float settingsW = 112f;
+        float importW = 132f;
+        float linkW = 132f;
+        float rightGap = 8f;
 
         Rectangle settingsBtn = new(topBar.X + topBar.Width - 14f - settingsW, topBar.Y + 13f, settingsW, 42f);
         Rectangle importBtn = new(settingsBtn.X - rightGap - importW, topBar.Y + 13f, importW, 42f);
+        Rectangle linkBtn = new(importBtn.X - rightGap - linkW, topBar.Y + 13f, linkW, 42f);
 
         float brandReserve = 264f;
-        float availableMid = importBtn.X - (topBar.X + brandReserve) - rightGap;
+        float availableMid = linkBtn.X - (topBar.X + brandReserve) - rightGap;
         float dropW = availableMid >= 420f ? Math.Clamp(availableMid * 0.36f, 130f, 250f) : 0f;
         Rectangle dropHint = dropW > 0f
-            ? new Rectangle(importBtn.X - rightGap - dropW, topBar.Y + 15f, dropW, 38f)
+            ? new Rectangle(linkBtn.X - rightGap - dropW, topBar.Y + 15f, dropW, 38f)
             : new Rectangle(0f, 0f, 0f, 0f);
 
-        float searchMaxX = (dropW > 0f ? dropHint.X : importBtn.X) - rightGap;
+        float searchMaxX = (dropW > 0f ? dropHint.X : linkBtn.X) - rightGap;
         float searchX = topBar.X + brandReserve;
         float searchW = MathF.Max(140f, searchMaxX - searchX);
         Rectangle searchBox = new(searchX, topBar.Y + 14f, searchW, 40f);
@@ -3593,13 +3689,14 @@ public sealed class SongSelectScreen : IGameScreen, IDisposable
         Rectangle rightPanel = new(margin + leftW + colGap + px, bodyY, screenW - margin * 2f - leftW - colGap, bodyH);
 
         bool isCompact = screenH < 670 || screenW < 1080;
-        layout = new MenuLayout(topBar, searchBox, dropHint, importBtn, settingsBtn, leftPanel, rightPanel, isCompact);
+        layout = new MenuLayout(topBar, searchBox, dropHint, linkBtn, importBtn, settingsBtn, leftPanel, rightPanel, isCompact);
     }
 
     private sealed record MenuLayout(
         Rectangle TopBar,
         Rectangle SearchBox,
         Rectangle DropHintBadge,
+        Rectangle LinkButton,
         Rectangle ImportButton,
         Rectangle SettingsButton,
         Rectangle LeftPanel,

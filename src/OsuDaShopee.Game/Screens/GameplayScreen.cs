@@ -114,7 +114,6 @@ public sealed class GameplayScreen : IGameScreen
     private double _pauseTimeMs;
     private double _resumeBannerUntilMs = double.NegativeInfinity;
     private double _resumeTotalRewindMs;
-    private double _sliderSlideCooldownSec;
 
     private double _smoothedHp = 100.0;
     private double _displayedScore;
@@ -521,7 +520,6 @@ public sealed class GameplayScreen : IGameScreen
         _finishOutroSec = 0.0;
         _resumeBannerUntilMs = double.NegativeInfinity;
         _resumeTotalRewindMs = 0.0;
-        _sliderSlideCooldownSec = 0.0;
 
         _smoothedHp = 100.0;
         _displayedScore = 0.0;
@@ -671,7 +669,6 @@ public sealed class GameplayScreen : IGameScreen
 
     private void ProcessHitEventsAndStates(double safeDtSec, double currentTimeMs, GameplayInputState input, UiTheme theme)
     {
-        bool anySliderTracking = false;
         bool hasActiveNonSpinnerObject = false;
         bool hasActiveSpinner = false;
         _newlyCompletedCount = 0;
@@ -695,9 +692,6 @@ public sealed class GameplayScreen : IGameScreen
 
             if (_sortedObjects[i] is Slider)
             {
-                if (state.SliderTracking && !state.IsCompleted)
-                    anySliderTracking = true;
-
                 float targetFollow = state.SliderTracking ? FollowExpandTarget : 1.0f;
                 float blend = 1f - MathF.Exp((float)(-safeDtSec * 18.0));
                 _sliderFollowScales[i] += (targetFollow - _sliderFollowScales[i]) * blend;
@@ -713,20 +707,6 @@ public sealed class GameplayScreen : IGameScreen
                 if ((obj is HitCircle || obj is Spinner) && state.FinalJudgment != HitJudgment.Miss)
                     _audio.Mixer.TriggerHitFlags(obj.HitSound);
             }
-        }
-
-        if (anySliderTracking)
-        {
-            _sliderSlideCooldownSec -= safeDtSec;
-            if (_sliderSlideCooldownSec <= 0.0)
-            {
-                _audio.Mixer.TriggerHitsound(SoundEffectId.SliderSlide, 0.35f);
-                _sliderSlideCooldownSec = 0.145;
-            }
-        }
-        else
-        {
-            _sliderSlideCooldownSec = 0.0;
         }
 
         float missScale = Math.Clamp(_playfield.Scale / 2.0f, 0.65f, 1.45f);
