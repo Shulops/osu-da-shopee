@@ -249,6 +249,27 @@ public sealed class AudioEngineTests
             if (File.Exists(tempMp3))
                 File.Delete(tempMp3);
         }
+
+        // Also test 48000 Hz stereo (common WASAPI native rate)
+        int rate48 = 48000;
+        var pcm48 = new float[rate48 * 3 * 2];
+        for (int i = 0; i < rate48 * 3; i++)
+        {
+            float v = 0.35f * MathF.Sin(2f * MathF.PI * 440f * i / rate48);
+            pcm48[i * 2] = v;
+            pcm48[i * 2 + 1] = v;
+        }
+        string tempMp3_48 = Path.Combine(Path.GetTempPath(), $"ods-trim48-{Guid.NewGuid():N}.mp3");
+        try
+        {
+            AudioTrimmer.TrimToMp3(pcm48, rate48, startSec: 0.5, endSec: 2.0, tempMp3_48, "Trim 48k", "Artist");
+            Assert.True(File.Exists(tempMp3_48));
+        }
+        finally
+        {
+            if (File.Exists(tempMp3_48))
+                File.Delete(tempMp3_48);
+        }
     }
 
     [Fact]

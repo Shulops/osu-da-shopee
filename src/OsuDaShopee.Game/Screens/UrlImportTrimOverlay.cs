@@ -24,6 +24,9 @@ public sealed class UrlImportTrimOverlay : IGameScreen
     private readonly object _dlLock = new();
     private CancellationTokenSource? _dlCts;
     private bool _isDownloading;
+    private bool _isTrimming;
+    private string? _pendingCompletedPath;
+    private BeatmapFocusMode _pendingCompletedFocus;
     private string _dlStage = string.Empty;
     private float _dlProgress;
     private string _errorMessage = string.Empty;
@@ -74,6 +77,8 @@ public sealed class UrlImportTrimOverlay : IGameScreen
         _errorMessage = string.Empty;
         _downloaded = null;
         _decoded = null;
+        _isTrimming = false;
+        _pendingCompletedPath = null;
         _startSec = 0.0;
         _endSec = 0.0;
         _totalSec = 0.0;
@@ -102,6 +107,29 @@ public sealed class UrlImportTrimOverlay : IGameScreen
         _clockSec += safeDt;
 
         _audio.UpdateClock(safeDt * 1000.0);
+
+        // Marshal finished background trim result onto the UI thread safely
+        string? readyPath = null;
+        BeatmapFocusMode readyFocus = BeatmapFocusMode.Auto;
+        lock (_dlLock)
+        {
+            if (_pendingCompletedPath is not null)
+            {
+                readyPath = _pendingCompletedPath;
+                readyFocus = _pendingCompletedFocus;
+                _pendingCompletedPath = null;
+                _isTrimming = false;
+            }
+        }
+        if (readyPath is not null)
+        {
+            var callback = _onReadyToImport;
+            _onReadyToImport = null;
+            _onClosed?.Invoke();
+            callback?.Invoke(readyPath, readyFocus);
+            return;
+        }
+
         if (_isPreviewPlaying && _decoded is not null && _audio.Mixer.IsMusicPlaying)
         {
             double curSec = _audio.Clock.CurrentTimeMs / 1000.0;
@@ -443,38 +471,89 @@ public sealed class UrlImportTrimOverlay : IGameScreen
         }
 
         // Bottom actions: Back to URL / Save & Generate Map
+        bool trimmingNow;
+        lock (_dlLock) trimmingNow = _isTrimming;
+
+        if (!string.IsNullOrWhiteSpace(_errorMessage))
+        {
+            _fonts.DrawText(
+                _fonts.TruncateWithEllipsis(_errorMessage, 13, w),
+                new Vector2(x, y + h - 72f),
+                13,
+                UiTheme.WithAlpha(new Color(244, 63, 94, 255), alpha),
+                bold: true);
+        }
+
         float btnH = 48f;
         float btnY = y + h - btnH;
-        if (UiPrimitives.DrawButton(new Rectangle(x, btnY, 170f, btnH), "← Outro Link", _fonts, theme, audio: _audio, fontSize: 14, alpha: alpha))
+        if (UiPrimitives.DrawButton(new Rectangle(x, btnY, 170f, btnH), "← Outro Link", _fonts, theme, audio: _audio, fontSize: 14, enabled: !trimmingNow, alpha: alpha) && !trimmingNow)
         {
             _audio.StopPreview();
             _isPreviewPlaying = false;
             _decoded = null;
             _downloaded = null;
+            _errorMessage = string.Empty;
             return;
         }
 
         Rectangle saveBtn = new(x + w - 260f, btnY, 260f, btnH);
-        if (UiPrimitives.DrawButton(saveBtn, "Salvar & Gerar Mapa", _fonts, theme, isPrimary: true, audio: _audio, fontSize: 16, alpha: alpha))
+        string saveLabel = trimmingNow ? "Recortando áudio..." : "Salvar & Gerar Mapa";
+        if (UiPrimitives.DrawButton(saveBtn, saveLabel, _fonts, theme, isPrimary: true, audio: _audio, fontSize: 16, enabled: !trimmingNow, alpha: alpha) && !trimmingNow)
         {
             _audio.StopPreview();
             _isPreviewPlaying = false;
+            _errorMessage = string.Empty;
 
-            string finalPath = dl.Mp3Path;
             bool needsTrim = _startSec > 0.25 || _endSec < _totalSec - 0.25;
-            if (needsTrim)
+            if (!needsTrim)
             {
-                string trimmedPath = Path.Combine(_workDir, $"trimmed_{Guid.NewGuid():N}.mp3");
-                AudioTrimmer.TrimToMp3(dec.StereoPlayback, dec.PlaybackSampleRate, _startSec, _endSec, trimmedPath, dl.Title, dl.Artist);
-                finalPath = trimmedPath;
+                var callback = _onReadyToImport;
+                var focus = _focusMode;
+                _onReadyToImport = null;
+                _onClosed?.Invoke();
+                callback?.Invoke(dl.Mp3Path, focus);
+                return;
             }
 
-            var callback = _onReadyToImport;
-            var focus = _focusMode;
-            _onReadyToImport = null;
-            _onClosed?.Invoke();
-            callback?.Invoke(finalPath, focus);
+            StartAsyncTrim(dec, dl, _startSec, _endSec, _focusMode);
         }
+    }
+
+    private void StartAsyncTrim(
+        DecodedMp3 dec,
+        MediaDownloadResult dl,
+        double startSec,
+        double endSec,
+        BeatmapFocusMode focusMode)
+    {
+        lock (_dlLock)
+        {
+            _isTrimming = true;
+            _pendingCompletedPath = null;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                string trimmedPath = Path.Combine(_workDir, $"trimmed_{Guid.NewGuid():N}.mp3");
+                AudioTrimmer.TrimToMp3(dec.StereoPlayback, dec.PlaybackSampleRate, startSec, endSec, trimmedPath, dl.Title, dl.Artist);
+                lock (_dlLock)
+                {
+                    _pendingCompletedPath = trimmedPath;
+                    _pendingCompletedFocus = focusMode;
+                    _isTrimming = false;
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_dlLock)
+                {
+                    _isTrimming = false;
+                    _errorMessage = $"Erro ao recortar áudio: {ex.Message}";
+                }
+            }
+        });
     }
 
     private void StartDownload(string url)

@@ -38,7 +38,7 @@ public static class AudioTrimmer
         int fadeInFrames = Math.Min(sliceFrames / 4, (int)(sampleRate * 0.015));
         int fadeOutFrames = Math.Min(sliceFrames / 4, (int)(sampleRate * 0.025));
 
-        byte[] pcm16 = new byte[sliceFrames * 4];
+        float[] slicedFloat = new float[sliceFrames * 2];
         for (int i = 0; i < sliceFrames; i++)
         {
             float env = 1.0f;
@@ -48,11 +48,22 @@ public static class AudioTrimmer
                 env *= (float)(sliceFrames - 1 - i) / fadeOutFrames;
 
             int srcIdx = (startFrame + i) * 2;
-            float l = Math.Clamp(stereoPcm[srcIdx] * env, -1.0f, 1.0f);
-            float r = Math.Clamp(stereoPcm[srcIdx + 1] * env, -1.0f, 1.0f);
+            slicedFloat[i * 2] = Math.Clamp(stereoPcm[srcIdx] * env, -1.0f, 1.0f);
+            slicedFloat[i * 2 + 1] = Math.Clamp(stereoPcm[srcIdx + 1] * env, -1.0f, 1.0f);
+        }
 
-            short sl = (short)Math.Round(l * 32767.0f);
-            short sr = (short)Math.Round(r * 32767.0f);
+        // Standardize to 44100 Hz stereo for universal Windows Media Foundation MP3 encoder compatibility
+        const int encodeRate = 44100;
+        float[] encodeFloat = sampleRate == encodeRate
+            ? slicedFloat
+            : AudioResampler.ResampleInterleaved(slicedFloat, channels: 2, sourceRate: sampleRate, targetRate: encodeRate);
+        int encodeFrames = encodeFloat.Length / 2;
+
+        byte[] pcm16 = new byte[encodeFrames * 4];
+        for (int i = 0; i < encodeFrames; i++)
+        {
+            short sl = (short)Math.Round(Math.Clamp(encodeFloat[i * 2], -1.0f, 1.0f) * 32767.0f);
+            short sr = (short)Math.Round(Math.Clamp(encodeFloat[i * 2 + 1], -1.0f, 1.0f) * 32767.0f);
 
             int dst = i * 4;
             pcm16[dst] = (byte)(sl & 0xFF);
@@ -66,7 +77,7 @@ public static class AudioTrimmer
             Directory.CreateDirectory(dir);
 
         using (var ms = new MemoryStream(pcm16))
-        using (var raw = new RawSourceWaveStream(ms, new WaveFormat(sampleRate, 16, 2)))
+        using (var raw = new RawSourceWaveStream(ms, new WaveFormat(encodeRate, 16, 2)))
         {
             MediaFoundationEncoder.EncodeToMp3(raw, outputMp3Path, 192000);
         }
